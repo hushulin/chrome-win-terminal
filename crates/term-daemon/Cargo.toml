@@ -1,0 +1,21 @@
+[package]
+name = "term-daemon"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+term-core = { path = "../term-core" }
+serde.workspace = true
+serde_json.workspace = true
+axum = { version = "0.7", features = ["ws"] }
+tokio = { version = "1", features = ["full"] }
+futures-util = "0.3"
+portable-pty = "0.8"
+vt100 = "0.15"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }

@@ -1,0 +1,35 @@
+# Chrome Win Terminal (MVP)
+
+Local **Windows ConPTY** terminal hosted inside Google Chrome, designed specifically for **human + Meta Muse Chrome Extension** co-operation.
+
+## Architecture
+
+- **`crates/term-core`**: Shared pure-Rust protocol types, OSC 133 / OSC 9;9 shell integration parser, ANSI stripper, and high-risk command policy classifier (native + `wasm32` compatible).
+- **`crates/term-wasm`**: `wasm-bindgen` entry exposing `term-core` helpers to the browser (`wasm-pack build crates/term-wasm --target web --out-dir ../../web/wasm-pkg`).
+- **`crates/term-daemon`**: Native Windows Rust daemon binding `127.0.0.1` only:
+  - Spawns real **Git Bash**, **PowerShell 7 (`pwsh`)**, or **CMD** over **Windows ConPTY** (`portable-pty`), sharing 100% of your local Windows filesystem, PATH, and native CLI tools (`muse`, `git`, `cargo`, `go`, `python`, etc.).
+  - Injects OSC 133 + OSC 9;9 shell integration so the UI and Muse Extension always know exact `IDLE` / `RUNNING` state, `Exit Code`, and `CWD`.
+  - Maintains persistent PTY sessions (closing/refreshing Chrome never kills running shells) and a clean `vt100` screen mirror.
+  - **Security Barrier**: Evaluates commands submitted through the web/agent interface; blocks credential exfiltration patterns and pops a **native Win32 `MessageBoxW` approval dialog** for destructive/remote-exec/git-push operations (browser extensions physically cannot click OS-native dialogs). All submissions are logged to `~/.chrome-win-terminal/audit.jsonl`.
+- **`web/`**: Dual-surface Chrome UI:
+  - Left: Windows Terminal visual interface (`xterm.js` if vendored in `web/vendor/`, with automatic plain-text fallback).
+  - Right: **Muse Agent Control Surface** with explicit ARIA controls (`Command Input`, `Run Command`, `Send Ctrl+C`, `Status`, `Exit Code`, `CWD`, `Terminal Output`).
+- **`skills/chrome-win-terminal-muse/`**: Ready-to-use skill package and copy-paste system prompt snippet for Meta Muse Chrome Extension and terminal agents.
+
+## Quickstart
+
+```pwsh
+cd chrome-win-terminal
+.\start.ps1
+```
+
+Options:
+- `.\start.ps1 -Shell pwsh` — start with PowerShell 7 instead of Git Bash
+- `.\start.ps1 -Port 17890 -Cwd C:\path\to\workspace` — custom port or starting directory
+- `.\start.ps1 -NoBrowser` — start daemon only and print the tokenized URL
+
+## Security Notes
+
+- Daemon binds strictly to `127.0.0.1` with a 256-bit random token stored in `~/.chrome-win-terminal/token` and passed via URL hash fragment (`#token=...`).
+- Every REST and WebSocket request validates `Origin` against `127.0.0.1:<port>` / `localhost:<port>`.
+- Toggle **Agent Mode: LOCKED** in the top bar whenever you want to temporarily freeze web/agent command submissions while keeping manual terminal typing active.

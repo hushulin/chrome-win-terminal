@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Local Windows Terminal (Chrome + Muse)</title>
+  <link rel="stylesheet" href="/vendor/xterm.css" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="wt-shell">
+    <!-- Windows Terminal style Tab Strip -->
+    <header class="wt-titlebar" role="banner">
+      <div id="tab-list" class="wt-tabs" role="tablist" aria-label="Terminal Tabs"></div>
+      <div class="wt-titlebar-actions">
+        <button id="agent-new-bash-btn" class="wt-btn" aria-label="New Git Bash Tab" title="New Git Bash Tab">+ Git Bash</button>
+        <button id="agent-new-pwsh-btn" class="wt-btn" aria-label="New PowerShell Tab" title="New PowerShell 7 Tab">+ PowerShell 7</button>
+        <button id="agent-lock-btn" class="wt-btn wt-btn-lock" aria-label="Toggle Agent Input Lock">Agent Mode: UNLOCKED</button>
+        <button id="toggle-agent-panel-btn" class="wt-btn" aria-label="Toggle Agent DOM Panel">Hide Agent Panel</button>
+      </div>
+    </header>
+
+    <!-- Status & Metadata Bar (Explicit Semantic DOM for Muse Chrome Extension) -->
+    <section class="status-strip" aria-label="Terminal Session Metadata">
+      <span id="agent-status-badge" class="badge badge-idle" aria-label="Session Status" data-state="IDLE">Status: IDLE</span>
+      <span id="agent-exit-code" class="meta-item" aria-label="Last Exit Code">Exit Code: -</span>
+      <span id="agent-cwd" class="meta-item meta-cwd" aria-label="Current Working Directory">CWD: -</span>
+      <span id="ws-connection-badge" class="meta-item meta-ws" aria-label="Daemon Connection">WS: Connecting...</span>
+    </section>
+
+    <!-- Security / Policy Alert Banner -->
+    <div id="agent-notice-banner" class="notice-banner hidden" role="alert" aria-label="Security Notice"></div>
+
+    <!-- Main Dual-Surface Workspace -->
+    <main class="workspace-grid">
+      <!-- Surface 1: Human Visual Terminal (1:1 Windows Terminal Canvas) -->
+      <section class="terminal-pane" aria-label="Interactive Visual Terminal">
+        <div id="xterm-container" class="xterm-host"></div>
+        <pre id="fallback-terminal" class="fallback-terminal hidden" aria-label="Fallback Terminal View"></pre>
+      </section>
+
+      <!-- Surface 2: Muse Chrome Extension Semantic DOM Console -->
+      <aside id="agent-panel" class="agent-panel" aria-label="Muse Agent Control Surface">
+        <div class="agent-section">
+          <div class="section-header">
+            <label for="agent-command-input" class="section-title">Command Input (Agent / Quick Run)</label>
+            <div class="inline-actions">
+              <button id="agent-run-btn" class="btn-primary" aria-label="Run Command">Run Command</button>
+              <button id="agent-interrupt-btn" class="btn-danger" aria-label="Send Ctrl+C Interrupt">Send Ctrl+C</button>
+              <button id="agent-refresh-btn" class="wt-btn" aria-label="Refresh Terminal Output">Refresh Output</button>
+            </div>
+          </div>
+          <textarea
+            id="agent-command-input"
+            class="command-textarea"
+            rows="3"
+            aria-label="Command Input"
+            placeholder="Type a bash or PowerShell command here (Ctrl+Enter or click Run Command)..."
+          ></textarea>
+        </div>
+
+        <div class="agent-section agent-output-section">
+          <div class="section-header">
+            <span class="section-title">Terminal Output (Clean Plain Text Mirror)</span>
+            <div class="inline-actions">
+              <button id="view-mode-recent-btn" class="wt-btn wt-btn-active" aria-label="Show Recent Command Output">Recent Output</button>
+              <button id="view-mode-screen-btn" class="wt-btn" aria-label="Show Full Screen Snapshot">Screen Snapshot</button>
+              <button id="copy-output-btn" class="wt-btn" aria-label="Copy Terminal Output">Copy</button>
+            </div>
+          </div>
+          <pre id="agent-output-mirror" class="output-mirror" role="log" aria-label="Terminal Output" aria-live="polite">(waiting for session output...)</pre>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Auth Token Prompt (only shown if URL #token=... is absent) -->
+  <div id="auth-modal" class="auth-modal hidden" role="dialog" aria-label="Daemon Authentication">
+    <div class="auth-card">
+      <h2>Connect to Local Rust ConPTY Daemon</h2>
+      <p>Paste the token from <code>~/.chrome-win-terminal/token</code> or open via <code>start.ps1</code>.</p>
+      <input id="auth-token-input" type="password" aria-label="Auth Token" placeholder="Paste daemon token..." />
+      <button id="auth-submit-btn" class="btn-primary" aria-label="Connect Daemon">Connect</button>
+    </div>
+  </div>
+
+  <script src="/vendor/xterm.js"></script>
+  <script src="/vendor/addon-fit.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
