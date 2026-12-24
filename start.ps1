@@ -3,46 +3,150 @@ param(
     [string]$Shell = "git_bash",
     [string]$Cwd = (Get-Location).Path,
     [switch]$NoBrowser,
-    [switch]$Release
+    [switch]$Release,
+    [string]$Repo = "hushulin/chrome-win-terminal",
+    [switch]$LocalBuild
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-$ProfileDir = if ($Release) { "release" } else { "debug" }
-$LocalExe = Join-Path $RepoRoot "term-daemon.exe"
-$ReleaseExe = Join-Path $RepoRoot "target\release\term-daemon.exe"
-$DebugExe = Join-Path $RepoRoot "target\debug\term-daemon.exe"
 
-if (Test-Path $LocalExe) {
-    $BinPath = $LocalExe
-} elseif ($Release -or (Test-Path $ReleaseExe)) {
-    $BinPath = $ReleaseExe
-} else {
-    $BinPath = $DebugExe
+function Resolve-LatestReleaseBinary {
+    param(
+        [string]$RepoSlug,
+        [string]$RootDir
+    )
+
+    $ApiUrl = "https://api.github.com/repos/$RepoSlug/releases/latest"
+    $Headers = @{
+        "User-Agent" = "chrome-win-terminal-launcher"
+        "Accept"     = "application/vnd.github+json"
+    }
+
+    Write-Host "[chrome-win-terminal] Querying latest GitHub release ($RepoSlug)..." -ForegroundColor Cyan
+    try {
+        $ReleaseInfo = Invoke-RestMethod -Uri $ApiUrl -Headers $Headers -TimeoutSec 15
+    } catch {
+        throw "Failed to query latest GitHub release ($ApiUrl): $($_.Exception.Message). Refusing to fall back to a stale local binary. Use -LocalBuild to compile locally."
+    }
+
+    $LatestTag = [string]$ReleaseInfo.tag_name
+    if ([string]::IsNullOrWhiteSpace($LatestTag)) {
+        throw "GitHub latest release response did not contain a valid tag_name."
+    }
+
+    $Assets = @($ReleaseInfo.assets)
+    if ($Assets.Count -eq 0) {
+        throw "GitHub release '$LatestTag' has no downloadable assets."
+    }
+
+    # Prefer standalone Windows x86_64 exe; fall back to Windows x86_64 bundle zip.
+    $Asset = $Assets | Where-Object { $_.name -match '^term-daemon(-windows-x86_64)?\.exe$' } | Select-Object -First 1
+    $IsZip = $false
+    if (-not $Asset) {
+        $Asset = $Assets | Where-Object { $_.name -match '^chrome-win-terminal-.*-windows-x86_64\.zip$' } | Select-Object -First 1
+        $IsZip = $true
+    }
+    if (-not $Asset -or [string]::IsNullOrWhiteSpace([string]$Asset.browser_download_url)) {
+        $Names = ($Assets | ForEach-Object { $_.name }) -join ", "
+        throw "No matching Windows x86_64 exe/zip asset found in release '$LatestTag'. Available assets: $Names"
+    }
+
+    $SafeTag = $LatestTag -replace '[^a-zA-Z0-9._-]', '_'
+    $CacheDir = Join-Path $RootDir "target\releases\$SafeTag"
+    $TargetExe = Join-Path $CacheDir "term-daemon.exe"
+    $MetaFile = Join-Path $CacheDir ".asset"
+    $ExpectedMeta = "$LatestTag|$($Asset.name)|$($Asset.size)"
+
+    if ((Test-Path $TargetExe) -and (Get-Item $TargetExe).Length -gt 0 -and (Test-Path $MetaFile)) {
+        $CachedMeta = (Get-Content -Raw $MetaFile).Trim()
+        if ($CachedMeta -eq $ExpectedMeta) {
+            Write-Host "[chrome-win-terminal] Using verified cached release $LatestTag ($($Asset.name))" -ForegroundColor Green
+            return $TargetExe
+        }
+    }
+
+    New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
+    $TmpDownload = Join-Path $CacheDir "$($Asset.name).download"
+    if (Test-Path $TmpDownload) { Remove-Item $TmpDownload -Force }
+
+    Write-Host "[chrome-win-terminal] Downloading $($Asset.name) ($LatestTag)..." -ForegroundColor Cyan
+    try {
+        Invoke-WebRequest -Uri $Asset.browser_download_url -Headers $Headers -OutFile $TmpDownload -TimeoutSec 120
+    } catch {
+        if (Test-Path $TmpDownload) { Remove-Item $TmpDownload -Force }
+        throw "Failed to download release asset '$($Asset.name)' from '$($Asset.browser_download_url)': $($_.Exception.Message)"
+    }
+
+    $DownloadedSize = (Get-Item $TmpDownload).Length
+    if ($DownloadedSize -le 0) {
+        Remove-Item $TmpDownload -Force
+        throw "Downloaded release asset '$($Asset.name)' is empty (0 bytes)."
+    }
+    if ($Asset.size -and $DownloadedSize -ne [long]$Asset.size) {
+        Remove-Item $TmpDownload -Force
+        throw "Downloaded size mismatch for '$($Asset.name)': expected $($Asset.size) bytes, got $DownloadedSize bytes."
+    }
+
+    if ($IsZip) {
+        $ExtractDir = Join-Path $CacheDir "extract_tmp"
+        if (Test-Path $ExtractDir) { Remove-Item $ExtractDir -Recurse -Force }
+        try {
+            Expand-Archive -Path $TmpDownload -DestinationPath $ExtractDir -Force
+            $ExtractedExe = Get-ChildItem -Path $ExtractDir -Filter "term-daemon.exe" -Recurse -File | Select-Object -First 1
+            if (-not $ExtractedExe -or $ExtractedExe.Length -le 0) {
+                throw "Archive '$($Asset.name)' did not contain a non-empty term-daemon.exe."
+            }
+            Move-Item -Path $ExtractedExe.FullName -Destination $TargetExe -Force
+        } finally {
+            if (Test-Path $ExtractDir) { Remove-Item $ExtractDir -Recurse -Force }
+            if (Test-Path $TmpDownload) { Remove-Item $TmpDownload -Force }
+        }
+    } else {
+        Move-Item -Path $TmpDownload -Destination $TargetExe -Force
+    }
+
+    if (-not (Test-Path $TargetExe) -or (Get-Item $TargetExe).Length -le 0) {
+        throw "Prepared binary is missing or empty at: $TargetExe"
+    }
+    Set-Content -Path $MetaFile -Value $ExpectedMeta -Encoding Ascii
+    Write-Host "[chrome-win-terminal] Ready release binary: $TargetExe ($LatestTag)" -ForegroundColor Green
+    return $TargetExe
 }
 
-if (-not (Test-Path $BinPath)) {
-    Write-Host "[chrome-win-terminal] Building term-daemon ($ProfileDir)..." -ForegroundColor Cyan
-    $BuildCmd = if ($Release) { "cargo build -p term-daemon --release" } else { "cargo build -p term-daemon" }
-    $VcVars = @(
-        "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
-        "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
-        "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-
-    Push-Location $RepoRoot
-    try {
-        if (-not (Get-Command link.exe -ErrorAction SilentlyContinue) -and $VcVars) {
-            cmd /c "`"$VcVars`" && $BuildCmd"
-        } else {
-            Invoke-Expression $BuildCmd
-        }
-        if ($LASTEXITCODE -ne 0) {
-            throw "Cargo build failed with exit code $LASTEXITCODE"
-        }
-    } finally {
-        Pop-Location
+if ($LocalBuild) {
+    $ProfileDir = if ($Release) { "release" } else { "debug" }
+    $BinPath = if ($Release) {
+        Join-Path $RepoRoot "target\release\term-daemon.exe"
+    } else {
+        Join-Path $RepoRoot "target\debug\term-daemon.exe"
     }
+
+    if (-not (Test-Path $BinPath)) {
+        Write-Host "[chrome-win-terminal] Building term-daemon ($ProfileDir)..." -ForegroundColor Cyan
+        $BuildCmd = if ($Release) { "cargo build -p term-daemon --release" } else { "cargo build -p term-daemon" }
+        $VcVars = @(
+            "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+            "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+            "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+        ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+        Push-Location $RepoRoot
+        try {
+            if (-not (Get-Command link.exe -ErrorAction SilentlyContinue) -and $VcVars) {
+                cmd /c "`"$VcVars`" && $BuildCmd"
+            } else {
+                Invoke-Expression $BuildCmd
+            }
+            if ($LASTEXITCODE -ne 0) {
+                throw "Cargo build failed with exit code $LASTEXITCODE"
+            }
+        } finally {
+            Pop-Location
+        }
+    }
+} else {
+    $BinPath = Resolve-LatestReleaseBinary -RepoSlug $Repo -RootDir $RepoRoot
 }
 
 $WebDir = Join-Path $RepoRoot "web"

@@ -6,7 +6,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -275,7 +275,12 @@ async fn interrupt_session(
         )
             .into_response();
     };
-    match sess.interrupt() {
+    let sess_clone = Arc::clone(&sess);
+    let res = tokio::task::spawn_blocking(move || sess_clone.interrupt())
+        .await
+        .map_err(|e| format!("Interrupt task failed: {e}"))
+        .and_then(|r| r);
+    match res {
         Ok(()) => Json(sess.snapshot()).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -304,7 +309,14 @@ async fn resize_session(
         )
             .into_response();
     };
-    match sess.resize(req.cols, req.rows) {
+    let sess_clone = Arc::clone(&sess);
+    let cols = req.cols;
+    let rows = req.rows;
+    let res = tokio::task::spawn_blocking(move || sess_clone.resize(cols, rows))
+        .await
+        .map_err(|e| format!("Resize task failed: {e}"))
+        .and_then(|r| r);
+    match res {
         Ok(()) => Json(sess.snapshot()).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -358,9 +370,45 @@ async fn ws_session(
     ws.on_upgrade(move |socket| handle_ws(socket, sess))
 }
 
+async fn forward_broadcast_to_sink<S, E, F>(
+    mut rx: tokio::sync::broadcast::Receiver<ServerMessage>,
+    mut sink: S,
+    mut make_snapshot: F,
+) where
+    S: Sink<Message, Error = E> + Unpin,
+    F: FnMut() -> term_core::SessionSnapshot,
+{
+    loop {
+        match rx.recv().await {
+            Ok(msg) => {
+                if let Ok(text) = serde_json::to_string(&msg) {
+                    if sink.send(Message::Text(text)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::warn!(
+                    skipped,
+                    "WebSocket broadcast lagged; pushing recovery snapshot and resuming"
+                );
+                let recovery = ServerMessage::Snapshot {
+                    snapshot: make_snapshot(),
+                };
+                if let Ok(text) = serde_json::to_string(&recovery) {
+                    if sink.send(Message::Text(text)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
 async fn handle_ws(socket: WebSocket, sess: Arc<crate::pty_session::PtySession>) {
     let (mut sender, mut receiver) = socket.split();
-    let mut rx = sess.subscribe();
+    let rx = sess.subscribe();
 
     // Send initial replay + snapshot immediately on connect/reconnect.
     let replay = sess.replay_bytes();
@@ -377,14 +425,9 @@ async fn handle_ws(socket: WebSocket, sess: Arc<crate::pty_session::PtySession>)
         let _ = sender.send(Message::Text(text)).await;
     }
 
+    let sess_for_send = Arc::clone(&sess);
     let send_task = tokio::spawn(async move {
-        while let Ok(msg) = rx.recv().await {
-            if let Ok(text) = serde_json::to_string(&msg) {
-                if sender.send(Message::Text(text)).await.is_err() {
-                    break;
-                }
-            }
-        }
+        forward_broadcast_to_sink(rx, sender, move || sess_for_send.snapshot()).await;
     });
 
     while let Some(Ok(msg)) = receiver.next().await {
@@ -393,7 +436,10 @@ async fn handle_ws(socket: WebSocket, sess: Arc<crate::pty_session::PtySession>)
                 if let Ok(cmd) = serde_json::from_str::<ClientMessage>(&text) {
                     match cmd {
                         ClientMessage::Input { data } => {
-                            let _ = sess.write_raw(&data);
+                            let sess_clone = Arc::clone(&sess);
+                            let _ =
+                                tokio::task::spawn_blocking(move || sess_clone.write_raw(&data))
+                                    .await;
                         }
                         ClientMessage::RunCommand { command, source } => {
                             let sess_clone = Arc::clone(&sess);
@@ -407,16 +453,18 @@ async fn handle_ws(socket: WebSocket, sess: Arc<crate::pty_session::PtySession>)
                             });
                         }
                         ClientMessage::Interrupt => {
-                            let _ = sess.interrupt();
+                            let sess_clone = Arc::clone(&sess);
+                            let _ =
+                                tokio::task::spawn_blocking(move || sess_clone.interrupt()).await;
                         }
                         ClientMessage::Resize { cols, rows } => {
-                            let _ = sess.resize(cols, rows);
+                            let sess_clone = Arc::clone(&sess);
+                            let _ =
+                                tokio::task::spawn_blocking(move || sess_clone.resize(cols, rows))
+                                    .await;
                         }
                         ClientMessage::RequestSnapshot => {
-                            let snap = sess.snapshot();
-                            // Snapshot refresh is broadcast via resize/poll or REST;
-                            // push directly through a no-op lock state or ignore.
-                            let _ = snap;
+                            sess.push_snapshot();
                         }
                     }
                 }
@@ -427,4 +475,128 @@ async fn handle_ws(socket: WebSocket, sess: Arc<crate::pty_session::PtySession>)
     }
 
     send_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+    use term_core::{CommandState, SessionSnapshot};
+
+    struct VecSink {
+        messages: Vec<ServerMessage>,
+    }
+
+    impl Sink<Message> for VecSink {
+        type Error = ();
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            if let Message::Text(text) = item {
+                let parsed: ServerMessage =
+                    serde_json::from_str(&text).expect("valid ServerMessage JSON");
+                self.messages.push(parsed);
+            }
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn dummy_snapshot(
+        state: CommandState,
+        exit_code: Option<i32>,
+        version: u64,
+        text: &str,
+    ) -> SessionSnapshot {
+        SessionSnapshot {
+            id: "sess-1".to_string(),
+            title: "Test".to_string(),
+            shell: ShellKind::GitBash,
+            state,
+            cwd: ".".to_string(),
+            last_command: Some("find ~".to_string()),
+            last_exit_code: exit_code,
+            running_secs: None,
+            cols: 80,
+            rows: 24,
+            agent_input_locked: false,
+            version,
+            screen_text: text.to_string(),
+            recent_output: text.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_forward_recovers_from_broadcast_lagged_and_delivers_command_finished() {
+        let (tx, rx) = tokio::sync::broadcast::channel::<ServerMessage>(4);
+
+        // Overflow the 4-slot broadcast channel before the receiver starts draining.
+        for i in 0..12 {
+            let _ = tx.send(ServerMessage::Output {
+                data: format!("chunk-{i}\n"),
+            });
+        }
+        // Final completion snapshot (CommandFinished with exit code 0).
+        let _ = tx.send(ServerMessage::Snapshot {
+            snapshot: dummy_snapshot(CommandState::Idle, Some(0), 15, "done"),
+        });
+        drop(tx);
+
+        let mut sink = VecSink {
+            messages: Vec::new(),
+        };
+        let recovery_calls = Arc::new(AtomicUsize::new(0));
+        let recovery_calls_clone = Arc::clone(&recovery_calls);
+
+        forward_broadcast_to_sink(rx, &mut sink, move || {
+            recovery_calls_clone.fetch_add(1, Ordering::SeqCst);
+            dummy_snapshot(CommandState::Running, None, 14, "recovery-snap")
+        })
+        .await;
+
+        assert_eq!(
+            recovery_calls.load(Ordering::SeqCst),
+            1,
+            "Lagged error should trigger exactly one recovery snapshot"
+        );
+        assert!(
+            matches!(
+                sink.messages.first(),
+                Some(ServerMessage::Snapshot { snapshot })
+                    if snapshot.screen_text == "recovery-snap" && snapshot.version == 14
+            ),
+            "first forwarded message after lag must be the full recovery snapshot"
+        );
+        assert!(
+            sink.messages.iter().any(|m| matches!(
+                m,
+                ServerMessage::Snapshot { snapshot }
+                    if snapshot.state == CommandState::Idle
+                        && snapshot.last_exit_code == Some(0)
+                        && snapshot.version == 15
+            )),
+            "CommandFinished snapshot must still be delivered after Lagged recovery"
+        );
+    }
 }

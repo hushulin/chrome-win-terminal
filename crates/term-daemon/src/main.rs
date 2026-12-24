@@ -79,6 +79,35 @@ fn state_dir() -> PathBuf {
     PathBuf::from(home).join(".chrome-win-terminal")
 }
 
+#[cfg(windows)]
+fn describe_conpty_backend() -> String {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    if let Some(dir) = exe_dir {
+        let dll = dir.join("conpty.dll");
+        let host = dir.join("OpenConsole.exe");
+        if dll.exists() {
+            if host.exists() {
+                return format!(
+                    "side-loaded conpty.dll + OpenConsole.exe ({})",
+                    dir.display()
+                );
+            }
+            return format!(
+                "side-loaded conpty.dll at {} (WARNING: OpenConsole.exe missing alongside it)",
+                dir.display()
+            );
+        }
+    }
+    "inbox Windows kernel32.dll ConPTY (optional: place official conpty.dll + OpenConsole.exe beside term-daemon.exe)".to_string()
+}
+
+#[cfg(not(windows))]
+fn describe_conpty_backend() -> String {
+    "native Unix PTY".to_string()
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -122,11 +151,15 @@ async fn main() {
         .await
         .expect("Failed to bind 127.0.0.1");
 
+    let conpty_backend = describe_conpty_backend();
+    tracing::info!(backend = %conpty_backend, "ConPTY backend detected");
+
     println!("============================================================");
     println!("Chrome Win Terminal Daemon listening on http://127.0.0.1:{}", args.port);
     println!("Open URL: http://127.0.0.1:{}/#token={}", args.port, token);
     println!("Token file: {}", token_path.display());
     println!("Audit log:  {}", dir.join("audit.jsonl").display());
+    println!("ConPTY:     {}", conpty_backend);
     println!("============================================================");
 
     axum::serve(listener, app)

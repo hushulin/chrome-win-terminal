@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify Rust tests
+        run: |
+          cargo test -p term-core --locked
+          cargo test -p term-daemon --locked
+
+      - name: Build term-daemon release binary
+        run: cargo build -p term-daemon --release --locked
+
+      - name: Package Windows release assets
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = $env:GITHUB_REF_NAME
+          if ([string]::IsNullOrWhiteSpace($Tag)) {
+            throw "GITHUB_REF_NAME is empty."
+          }
+
+          $DistDir = Join-Path $PWD "dist"
+          $BundleDir = Join-Path $DistDir "bundle"
+          New-Item -ItemType Directory -Force -Path $BundleDir | Out-Null
+
+          $ExeSrc = Join-Path $PWD "target\release\term-daemon.exe"
+          if (-not (Test-Path $ExeSrc) -or (Get-Item $ExeSrc).Length -le 0) {
+            throw "Release binary missing or empty: $ExeSrc"
+          }
+
+          # Standalone Windows x86_64 binary
+          $StandaloneExe = Join-Path $DistDir "term-daemon-windows-x86_64.exe"
+          Copy-Item $ExeSrc $StandaloneExe -Force
+
+          # Full Windows x86_64 bundle ZIP (matching v0.1.0 asset layout)
+          Copy-Item $ExeSrc (Join-Path $BundleDir "term-daemon.exe") -Force
+          Copy-Item "start.ps1", "README.md", "LICENSE" $BundleDir -Force
+          Copy-Item "web" (Join-Path $BundleDir "web") -Recurse -Force
+          Copy-Item "skills" (Join-Path $BundleDir "skills") -Recurse -Force
+
+          $BundleZip = Join-Path $DistDir "chrome-win-terminal-$Tag-windows-x86_64.zip"
+          Compress-Archive -Path (Join-Path $BundleDir "*") -DestinationPath $BundleZip -Force
+
+          # Standalone Muse skill package ZIP
+          $SkillZip = Join-Path $DistDir "chrome-win-terminal-muse-skill-$Tag.zip"
+          Compress-Archive -Path "skills\chrome-win-terminal-muse\*" -DestinationPath $SkillZip -Force
+
+          Remove-Item $BundleDir -Recurse -Force
+
+          # Generate SHA256SUMS.txt
+          $Assets = Get-ChildItem -Path $DistDir -File | Sort-Object Name
+          $HashLines = foreach ($f in $Assets) {
+            $h = (Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLowerInvariant()
+            "$h  $($f.Name)"
+          }
+          Set-Content -Path (Join-Path $DistDir "SHA256SUMS.txt") -Value $HashLines -Encoding Ascii
+
+          Get-ChildItem -Path $DistDir -File | Format-Table Name, Length -AutoSize
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = $env:GITHUB_REF_NAME
+          $Files = (Get-ChildItem -Path "dist" -File).FullName
+          gh release create $Tag $Files `
+            --title "$Tag — Chrome Win Terminal (Windows ConPTY)" `
+            --generate-notes

@@ -38,6 +38,20 @@
   let fitAddon = null;
   let viewMode = "recent"; // "recent" | "screen"
   let resizeDebounce = null;
+  let lastTabsSignature = null;
+  let lastStatusState = null;
+  let lastStatusText = null;
+  let lastExitCodeText = null;
+  let lastCwdText = null;
+  let lastLocked = null;
+  let lastMirrorText = null;
+  let hasRenderedMirror = false;
+  let lastFallbackText = null;
+  let hasRenderedFallback = false;
+  let lastAppliedSessionId = null;
+  let lastAppliedVersion = 0;
+  let pendingSnapshot = null;
+  let snapshotRafId = null;
 
   function extractToken() {
     const hash = window.location.hash || "";
@@ -150,7 +164,19 @@
     }
   }
 
-  function renderTabs() {
+  function isNearBottom(el, threshold = 32) {
+    return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
+  }
+
+  function renderTabs(force = false) {
+    const signature =
+      `${activeSessionId || ""}|` +
+      sessions.map((s) => `${s.id}:${s.title}:${s.state}`).join("|");
+    if (!force && signature === lastTabsSignature) {
+      return;
+    }
+    lastTabsSignature = signature;
+
     els.tabList.innerHTML = "";
     sessions.forEach((s) => {
       const tab = document.createElement("div");
@@ -178,8 +204,59 @@
     });
   }
 
-  function applySnapshot(snap) {
+  function scheduleApplySnapshot(snap) {
+    // Version-based deduplication for WS snapshots (backward compatible when version is absent/0).
+    if (
+      snap &&
+      snap.id === lastAppliedSessionId &&
+      typeof snap.version === "number" &&
+      snap.version > 0 &&
+      snap.version <= lastAppliedVersion
+    ) {
+      return;
+    }
+    pendingSnapshot = snap;
+    if (typeof window.requestAnimationFrame !== "function") {
+      const next = pendingSnapshot;
+      pendingSnapshot = null;
+      applySnapshot(next);
+      return;
+    }
+    if (snapshotRafId !== null) {
+      return;
+    }
+    snapshotRafId = window.requestAnimationFrame(() => {
+      snapshotRafId = null;
+      if (pendingSnapshot) {
+        const next = pendingSnapshot;
+        pendingSnapshot = null;
+        applySnapshot(next);
+      }
+    });
+  }
+
+  function applySnapshot(snap, force = false) {
+    // Discard any queued WS snapshot older than an explicit immediate apply.
+    pendingSnapshot = null;
+    if (snapshotRafId !== null && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(snapshotRafId);
+      snapshotRafId = null;
+    }
+
+    const incomingVersion =
+      typeof snap.version === "number" && snap.version > 0 ? snap.version : 0;
+    if (
+      !force &&
+      snap.id === lastAppliedSessionId &&
+      incomingVersion > 0 &&
+      incomingVersion <= lastAppliedVersion
+    ) {
+      return;
+    }
+
     activeSnapshot = snap;
+    lastAppliedSessionId = snap.id;
+    lastAppliedVersion = incomingVersion;
     const idx = sessions.findIndex((s) => s.id === snap.id);
     if (idx >= 0) {
       sessions[idx] = snap;
@@ -188,48 +265,87 @@
     }
     renderTabs();
 
-    // Update semantic DOM status badge
+    // Update semantic DOM status badge only when state/text changes
     const state = snap.state || "IDLE";
-    els.statusBadge.dataset.state = state;
-    els.statusBadge.className = "badge";
+    let statusClass = "badge badge-idle";
+    let statusText = "Status: IDLE";
     if (state === "RUNNING") {
-      els.statusBadge.classList.add("badge-running");
+      statusClass = "badge badge-running";
       const sec = snap.running_secs != null ? ` (${snap.running_secs}s)` : "";
-      els.statusBadge.textContent = `Status: RUNNING${sec}`;
+      statusText = `Status: RUNNING${sec}`;
     } else if (state === "AWAITING_APPROVAL") {
-      els.statusBadge.classList.add("badge-approval");
-      els.statusBadge.textContent = "Status: AWAITING_APPROVAL";
+      statusClass = "badge badge-approval";
+      statusText = "Status: AWAITING_APPROVAL";
     } else if (state === "EXITED") {
-      els.statusBadge.classList.add("badge-exited");
-      els.statusBadge.textContent = "Status: EXITED";
-    } else {
-      els.statusBadge.classList.add("badge-idle");
-      els.statusBadge.textContent = "Status: IDLE";
+      statusClass = "badge badge-exited";
+      statusText = "Status: EXITED";
+    }
+    if (state !== lastStatusState) {
+      els.statusBadge.dataset.state = state;
+      els.statusBadge.className = statusClass;
+      lastStatusState = state;
+    }
+    if (statusText !== lastStatusText) {
+      els.statusBadge.textContent = statusText;
+      lastStatusText = statusText;
     }
 
-    els.exitCode.textContent =
+    const exitText =
       snap.last_exit_code != null ? `Exit Code: ${snap.last_exit_code}` : "Exit Code: -";
-    els.cwd.textContent = `CWD: ${snap.cwd || "-"}`;
+    if (exitText !== lastExitCodeText) {
+      els.exitCode.textContent = exitText;
+      lastExitCodeText = exitText;
+    }
+
+    const cwdText = `CWD: ${snap.cwd || "-"}`;
+    if (cwdText !== lastCwdText) {
+      els.cwd.textContent = cwdText;
+      lastCwdText = cwdText;
+    }
 
     // Lock state
-    els.lockBtn.classList.toggle("locked", !!snap.agent_input_locked);
-    els.lockBtn.textContent = snap.agent_input_locked
-      ? "Agent Mode: LOCKED"
-      : "Agent Mode: UNLOCKED";
-    els.cmdInput.disabled = !!snap.agent_input_locked;
-    els.runBtn.disabled = !!snap.agent_input_locked;
+    const locked = !!snap.agent_input_locked;
+    if (locked !== lastLocked) {
+      els.lockBtn.classList.toggle("locked", locked);
+      els.lockBtn.textContent = locked ? "Agent Mode: LOCKED" : "Agent Mode: UNLOCKED";
+      els.cmdInput.disabled = locked;
+      els.runBtn.disabled = locked;
+      lastLocked = locked;
+    }
 
-    // Clean plain-text DOM mirror for Muse Chrome Extension
+    // Clean plain-text DOM mirror for Muse Chrome Extension:
+    // skip rewrite when unchanged, and only auto-scroll when user is near bottom.
     const text =
       viewMode === "recent" && snap.recent_output && snap.recent_output.trim().length > 0
         ? snap.recent_output
         : snap.screen_text || "(empty screen)";
-    els.outputMirror.textContent = text;
-    els.outputMirror.scrollTop = els.outputMirror.scrollHeight;
+    if (text !== lastMirrorText) {
+      const stickToBottom = !hasRenderedMirror || isNearBottom(els.outputMirror);
+      const prevScrollTop = els.outputMirror.scrollTop;
+      els.outputMirror.textContent = text;
+      if (stickToBottom) {
+        els.outputMirror.scrollTop = els.outputMirror.scrollHeight;
+      } else {
+        els.outputMirror.scrollTop = prevScrollTop;
+      }
+      lastMirrorText = text;
+      hasRenderedMirror = true;
+    }
 
     if (!term) {
-      els.fallbackTerminal.textContent = snap.screen_text || "";
-      els.fallbackTerminal.scrollTop = els.fallbackTerminal.scrollHeight;
+      const fallbackText = snap.screen_text || "";
+      if (fallbackText !== lastFallbackText) {
+        const stickToBottom = !hasRenderedFallback || isNearBottom(els.fallbackTerminal);
+        const prevScrollTop = els.fallbackTerminal.scrollTop;
+        els.fallbackTerminal.textContent = fallbackText;
+        if (stickToBottom) {
+          els.fallbackTerminal.scrollTop = els.fallbackTerminal.scrollHeight;
+        } else {
+          els.fallbackTerminal.scrollTop = prevScrollTop;
+        }
+        lastFallbackText = fallbackText;
+        hasRenderedFallback = true;
+      }
     }
   }
 
@@ -266,7 +382,7 @@
         if (msg.type === "output" && term) {
           term.write(msg.data);
         } else if (msg.type === "snapshot" && msg.snapshot) {
-          applySnapshot(msg.snapshot);
+          scheduleApplySnapshot(msg.snapshot);
         } else if (msg.type === "notice") {
           showNotice(msg.message, msg.level);
         } else if (msg.type === "error") {
@@ -289,11 +405,17 @@
 
   async function selectSession(id) {
     activeSessionId = id;
+    lastAppliedSessionId = null;
+    lastAppliedVersion = 0;
+    lastMirrorText = null;
+    hasRenderedMirror = false;
+    lastFallbackText = null;
+    hasRenderedFallback = false;
     clearNotice();
     connectWs(id);
     try {
       const snap = await api(`/api/sessions/${encodeURIComponent(id)}`);
-      applySnapshot(snap);
+      applySnapshot(snap, true);
     } catch (e) {
       showNotice(e.message, "error");
     }
@@ -366,7 +488,7 @@
     if (!activeSessionId) return;
     try {
       const snap = await api(`/api/sessions/${encodeURIComponent(activeSessionId)}`);
-      applySnapshot(snap);
+      applySnapshot(snap, true);
     } catch (e) {
       showNotice(e.message, "error");
     }
@@ -428,14 +550,18 @@
     viewMode = "recent";
     els.viewRecentBtn.classList.add("wt-btn-active");
     els.viewScreenBtn.classList.remove("wt-btn-active");
-    if (activeSnapshot) applySnapshot(activeSnapshot);
+    lastMirrorText = null;
+    hasRenderedMirror = false;
+    if (activeSnapshot) applySnapshot(activeSnapshot, true);
   };
 
   els.viewScreenBtn.onclick = () => {
     viewMode = "screen";
     els.viewScreenBtn.classList.add("wt-btn-active");
     els.viewRecentBtn.classList.remove("wt-btn-active");
-    if (activeSnapshot) applySnapshot(activeSnapshot);
+    lastMirrorText = null;
+    hasRenderedMirror = false;
+    if (activeSnapshot) applySnapshot(activeSnapshot, true);
   };
 
   els.copyOutputBtn.onclick = async () => {

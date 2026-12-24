@@ -24,6 +24,8 @@ cd chrome-win-terminal
 ```
 
 Options:
+- `.\start.ps1` — downloads and launches the latest GitHub Release `term-daemon.exe` (cached per tag under `target/releases/<tag>/`)
+- `.\start.ps1 -LocalBuild [-Release]` — build and launch from local Cargo sources instead of GitHub Release
 - `.\start.ps1 -Shell pwsh` — start with PowerShell 7 instead of Git Bash
 - `.\start.ps1 -Port 17890 -Cwd C:\path\to\workspace` — custom port or starting directory
 - `.\start.ps1 -NoBrowser` — start daemon only and print the tokenized URL

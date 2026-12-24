@@ -3,13 +3,16 @@
 
 use crate::approval::AuditLogger;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
-use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use term_core::osc::{strip_ansi, OscEvent, OscScanner};
+use term_core::osc::{AnsiTextCleaner, OscEvent, OscScanner};
 use term_core::policy::evaluate_command;
 use term_core::{CommandState, RiskLevel, ServerMessage, SessionSnapshot, ShellKind};
 use tokio::sync::broadcast;
@@ -17,6 +20,164 @@ use uuid::Uuid;
 
 const MAX_RAW_REPLAY_BYTES: usize = 64 * 1024;
 const MAX_CLEAN_OUTPUT_CHARS: usize = 32 * 1024;
+// Snapshot only reads visible screen (`screen().contents()`); browser scrollback is owned
+// by xterm.js (5000 lines) and reconnect history by raw_replay (64KB). Keeping 0 avoids
+// ~3.8MB/session scrollback retention and per-line VecDeque<Row> churn in vt100::Grid::scroll_up.
+const PARSER_SCROLLBACK: usize = 0;
+const BROADCAST_CAPACITY: usize = 1024;
+const READER_CHANNEL_CAPACITY: usize = 256;
+const OUTPUT_COALESCE_INTERVAL: Duration = Duration::from_millis(16);
+const OUTPUT_COALESCE_MAX_BYTES: usize = 64 * 1024;
+
+fn push_raw_replay(buf: &mut VecDeque<u8>, chunk: &[u8]) {
+    if chunk.len() >= MAX_RAW_REPLAY_BYTES {
+        buf.clear();
+        buf.extend(&chunk[chunk.len() - MAX_RAW_REPLAY_BYTES..]);
+        return;
+    }
+    let total = buf.len() + chunk.len();
+    if total > MAX_RAW_REPLAY_BYTES {
+        buf.drain(..(total - MAX_RAW_REPLAY_BYTES));
+    }
+    buf.extend(chunk);
+}
+
+fn push_clean_recent(buf: &mut VecDeque<u8>, clean_chunk: &str) {
+    if clean_chunk.is_empty() {
+        return;
+    }
+    let bytes = clean_chunk.as_bytes();
+    if bytes.len() >= MAX_CLEAN_OUTPUT_CHARS {
+        let mut start = bytes.len() - MAX_CLEAN_OUTPUT_CHARS;
+        while start < bytes.len() && !clean_chunk.is_char_boundary(start) {
+            start += 1;
+        }
+        buf.clear();
+        buf.extend(&bytes[start..]);
+        return;
+    }
+    let total = buf.len() + bytes.len();
+    if total > MAX_CLEAN_OUTPUT_CHARS {
+        buf.drain(..(total - MAX_CLEAN_OUTPUT_CHARS));
+        // Advance past any UTF-8 continuation bytes so buf always starts on a char boundary.
+        while buf
+            .front()
+            .is_some_and(|&b| (b & 0b1100_0000) == 0b1000_0000)
+        {
+            buf.pop_front();
+        }
+    }
+    buf.extend(bytes);
+}
+
+fn deque_to_lossy_string(buf: &VecDeque<u8>) -> String {
+    if buf.is_empty() {
+        return String::new();
+    }
+    let (s1, s2) = buf.as_slices();
+    if s2.is_empty() {
+        return String::from_utf8_lossy(s1).into_owned();
+    }
+    let mut flat = Vec::with_capacity(buf.len());
+    flat.extend_from_slice(s1);
+    flat.extend_from_slice(s2);
+    String::from_utf8_lossy(&flat).into_owned()
+}
+
+/// Drain the longest valid UTF-8 prefix from `pending` (keeping up to 3 trailing incomplete
+/// multi-byte UTF-8 bytes for the next flush so streamed Output frames never split CJK/emoji).
+fn drain_pending_output_utf8(pending: &mut Vec<u8>) -> String {
+    if pending.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(pending.len());
+    let mut consumed = 0usize;
+    while consumed < pending.len() {
+        let slice = &pending[consumed..];
+        match std::str::from_utf8(slice) {
+            Ok(valid) => {
+                out.push_str(valid);
+                consumed = pending.len();
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&slice[..valid_up_to]) {
+                        out.push_str(valid);
+                    }
+                    consumed += valid_up_to;
+                }
+                if let Some(invalid_len) = err.error_len() {
+                    out.push('\u{FFFD}');
+                    consumed += invalid_len;
+                } else {
+                    // Incomplete UTF-8 sequence at buffer tail: retain for next chunk.
+                    break;
+                }
+            }
+        }
+    }
+    if consumed == pending.len() {
+        pending.clear();
+    } else if consumed > 0 {
+        pending.drain(..consumed);
+    }
+    out
+}
+
+fn lock_recover<'a, T>(mutex: &'a Mutex<T>, label: &'static str) -> MutexGuard<'a, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            tracing::error!(lock = label, "Mutex poisoned; recovering inner state");
+            poisoned.into_inner()
+        }
+    }
+}
+
+fn safe_parser_process(parser: &mut vt100::Parser, rows: u16, cols: u16, chunk: &[u8]) -> bool {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        parser.process(chunk);
+    }));
+    if res.is_err() {
+        tracing::error!(
+            rows,
+            cols,
+            chunk_len = chunk.len(),
+            "vt100 parser panicked while processing PTY output; rebuilding parser"
+        );
+        *parser = vt100::Parser::new(rows, cols, PARSER_SCROLLBACK);
+        return false;
+    }
+    true
+}
+
+fn safe_parser_resize(parser: &mut vt100::Parser, rows: u16, cols: u16) -> bool {
+    let (old_rows, old_cols) = parser.screen().size();
+    if cols < old_cols || rows < old_rows {
+        // vt100 0.15.2 Row::resize truncates cells without clearing an orphaned trailing
+        // wide-character cell at cols - 1 (later panicking in Row::clear_wide at row.rs:89),
+        // and Grid::set_size does not clamp saved_pos on shrink. Rebuild at the new size.
+        *parser = vt100::Parser::new(rows, cols, PARSER_SCROLLBACK);
+        return true;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        parser.set_size(rows, cols);
+    }));
+    if res.is_err() {
+        tracing::error!(
+            old_rows,
+            old_cols,
+            rows,
+            cols,
+            "vt100 parser panicked while resizing; rebuilding parser"
+        );
+        *parser = vt100::Parser::new(rows, cols, PARSER_SCROLLBACK);
+        return false;
+    }
+    true
+}
 
 struct SessionInner {
     id: String,
@@ -30,21 +191,83 @@ struct SessionInner {
     cols: u16,
     rows: u16,
     agent_input_locked: bool,
+    version: u64,
     parser: vt100::Parser,
-    raw_replay: Vec<u8>,
-    clean_recent: String,
-    master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
-    child: Box<dyn portable_pty::Child + Send + Sync>,
+    raw_replay: VecDeque<u8>,
+    clean_recent: VecDeque<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotFingerprint {
+    state: CommandState,
+    cwd: String,
+    last_command: Option<String>,
+    last_exit_code: Option<i32>,
+    cols: u16,
+    rows: u16,
+    agent_input_locked: bool,
+    screen_len: usize,
+    screen_hash: u64,
+    recent_len: usize,
+    recent_hash: u64,
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    s.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl SessionInner {
+    fn bump_version(&mut self) -> u64 {
+        self.version = self.version.saturating_add(1);
+        self.version
+    }
+
+    fn snapshot_fingerprint(snap: &SessionSnapshot) -> SnapshotFingerprint {
+        SnapshotFingerprint {
+            state: snap.state,
+            cwd: snap.cwd.clone(),
+            last_command: snap.last_command.clone(),
+            last_exit_code: snap.last_exit_code,
+            cols: snap.cols,
+            rows: snap.rows,
+            agent_input_locked: snap.agent_input_locked,
+            screen_len: snap.screen_text.len(),
+            screen_hash: hash_str(&snap.screen_text),
+            recent_len: snap.recent_output.len(),
+            recent_hash: hash_str(&snap.recent_output),
+        }
+    }
+
+    fn snapshot_if_changed(
+        &mut self,
+        last_fp: &mut Option<SnapshotFingerprint>,
+    ) -> Option<SessionSnapshot> {
+        let mut snap = self.snapshot();
+        let fp = Self::snapshot_fingerprint(&snap);
+        if last_fp.as_ref() == Some(&fp) {
+            return None;
+        }
+        snap.version = self.bump_version();
+        *last_fp = Some(fp);
+        Some(snap)
+    }
+
     fn snapshot(&self) -> SessionSnapshot {
         let running_secs = if self.state == CommandState::Running {
             self.running_since.map(|t| t.elapsed().as_secs())
         } else {
             None
         };
+        let screen_text = catch_unwind(AssertUnwindSafe(|| self.parser.screen().contents()))
+            .unwrap_or_else(|_| {
+                tracing::error!(
+                    session_id = %self.id,
+                    "vt100 screen().contents() panicked during snapshot"
+                );
+                String::new()
+            });
         SessionSnapshot {
             id: self.id.clone(),
             title: self.title.clone(),
@@ -57,26 +280,45 @@ impl SessionInner {
             cols: self.cols,
             rows: self.rows,
             agent_input_locked: self.agent_input_locked,
-            screen_text: self.parser.screen().contents(),
-            recent_output: self.clean_recent.clone(),
+            version: self.version,
+            screen_text,
+            recent_output: deque_to_lossy_string(&self.clean_recent),
         }
+    }
+}
+
+trait PtyResizer: Send {
+    fn resize_pty(&self, size: PtySize) -> Result<(), String>;
+}
+
+impl PtyResizer for Box<dyn MasterPty + Send> {
+    fn resize_pty(&self, size: PtySize) -> Result<(), String> {
+        self.resize(size).map_err(|e| format!("Resize failed: {e}"))
     }
 }
 
 pub struct PtySession {
     inner: Arc<Mutex<SessionInner>>,
+    master: Arc<Mutex<Box<dyn PtyResizer>>>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    child: Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>>,
     tx: broadcast::Sender<ServerMessage>,
     audit: AuditLogger,
 }
 
 impl PtySession {
     pub fn snapshot(&self) -> SessionSnapshot {
-        self.inner.lock().unwrap().snapshot()
+        lock_recover(&self.inner, "session.snapshot").snapshot()
+    }
+
+    pub fn push_snapshot(&self) {
+        let snap = self.snapshot();
+        let _ = self.tx.send(ServerMessage::Snapshot { snapshot: snap });
     }
 
     pub fn replay_bytes(&self) -> String {
-        let guard = self.inner.lock().unwrap();
-        String::from_utf8_lossy(&guard.raw_replay).into_owned()
+        let guard = lock_recover(&self.inner, "session.replay_bytes");
+        deque_to_lossy_string(&guard.raw_replay)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<ServerMessage> {
@@ -85,14 +327,13 @@ impl PtySession {
 
     /// Raw terminal input from human interacting directly with the visual canvas.
     pub fn write_raw(&self, data: &str) -> Result<(), String> {
-        let mut guard = self.inner.lock().unwrap();
-        if guard.state == CommandState::Exited {
+        if lock_recover(&self.inner, "session.write_raw.state").state == CommandState::Exited {
             return Err("Session has already exited.".to_string());
         }
-        guard
-            .writer
+        let mut writer = lock_recover(&self.writer, "session.write_raw.io");
+        writer
             .write_all(data.as_bytes())
-            .and_then(|_| guard.writer.flush())
+            .and_then(|_| writer.flush())
             .map_err(|e| format!("PTY write failed: {e}"))
     }
 
@@ -109,28 +350,33 @@ impl PtySession {
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
         let cols = cols.clamp(20, 400);
         let rows = rows.clamp(6, 150);
-        let mut guard = self.inner.lock().unwrap();
-        guard
-            .master
-            .resize(PtySize {
+        // Perform blocking ConPTY ResizePseudoConsole outside SessionInner lock
+        // so the PTY reader can keep draining stdout without deadlocking.
+        {
+            let master = lock_recover(&self.master, "session.resize.master");
+            master.resize_pty(PtySize {
                 rows,
                 cols,
                 pixel_width: 0,
                 pixel_height: 0,
-            })
-            .map_err(|e| format!("Resize failed: {e}"))?;
-        guard.cols = cols;
-        guard.rows = rows;
-        guard.parser.set_size(rows, cols);
-        let snap = guard.snapshot();
-        drop(guard);
+            })?;
+        }
+        let snap = {
+            let mut guard = lock_recover(&self.inner, "session.resize.state");
+            guard.cols = cols;
+            guard.rows = rows;
+            safe_parser_resize(&mut guard.parser, rows, cols);
+            guard.bump_version();
+            guard.snapshot()
+        };
         let _ = self.tx.send(ServerMessage::Snapshot { snapshot: snap });
         Ok(())
     }
 
     pub fn set_agent_lock(&self, locked: bool) -> SessionSnapshot {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock_recover(&self.inner, "session.set_agent_lock");
         guard.agent_input_locked = locked;
+        guard.bump_version();
         let snap = guard.snapshot();
         drop(guard);
         let _ = self.tx.send(ServerMessage::Snapshot {
@@ -147,7 +393,7 @@ impl PtySession {
         }
 
         let (session_id, title, cwd, locked, exited) = {
-            let guard = self.inner.lock().unwrap();
+            let guard = lock_recover(&self.inner, "session.run_command.preflight");
             (
                 guard.id.clone(),
                 guard.title.clone(),
@@ -178,8 +424,9 @@ impl PtySession {
             }
             RiskLevel::NeedsApproval => {
                 {
-                    let mut guard = self.inner.lock().unwrap();
+                    let mut guard = lock_recover(&self.inner, "session.run_command.approval");
                     guard.state = CommandState::AwaitingApproval;
+                    guard.bump_version();
                     let snap = guard.snapshot();
                     let _ = self.tx.send(ServerMessage::Snapshot { snapshot: snap });
                 }
@@ -195,8 +442,9 @@ impl PtySession {
 
                 if !approved {
                     let snap = {
-                        let mut guard = self.inner.lock().unwrap();
+                        let mut guard = lock_recover(&self.inner, "session.run_command.denied");
                         guard.state = CommandState::Idle;
+                        guard.bump_version();
                         guard.snapshot()
                     };
                     self.audit
@@ -218,21 +466,40 @@ impl PtySession {
             }
         }
 
-        let snap = {
-            let mut guard = self.inner.lock().unwrap();
+        {
+            let mut guard = lock_recover(&self.inner, "session.run_command.mark_running");
             guard.last_command = Some(trimmed.clone());
             guard.state = CommandState::Running;
             guard.running_since = Some(Instant::now());
             guard.clean_recent.clear();
-            // Send command terminated with CR for Windows ConPTY shells.
-            let payload = format!("{trimmed}\r");
+            guard.bump_version();
+        }
+
+        // Send command terminated with CR for Windows ConPTY shells outside SessionInner lock.
+        let payload = format!("{trimmed}\r");
+        let writer = Arc::clone(&self.writer);
+        let write_result = tokio::task::spawn_blocking(move || {
+            let mut guard = lock_recover(&writer, "session.run_command.write");
             guard
-                .writer
                 .write_all(payload.as_bytes())
-                .and_then(|_| guard.writer.flush())
-                .map_err(|e| format!("Failed writing command to PTY: {e}"))?;
-            guard.snapshot()
-        };
+                .and_then(|_| guard.flush())
+                .map_err(|e| format!("Failed writing command to PTY: {e}"))
+        })
+        .await
+        .map_err(|e| format!("Failed writing command to PTY: {e}"))
+        .and_then(|res| res);
+
+        if let Err(err) = write_result {
+            let mut guard = lock_recover(&self.inner, "session.run_command.write_err");
+            if guard.state == CommandState::Running {
+                guard.state = CommandState::Idle;
+                guard.running_since = None;
+                guard.bump_version();
+            }
+            return Err(err);
+        }
+
+        let snap = self.snapshot();
         let _ = self.tx.send(ServerMessage::Snapshot {
             snapshot: snap.clone(),
         });
@@ -240,10 +507,13 @@ impl PtySession {
     }
 
     pub fn kill(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            let _ = guard.child.kill();
-            guard.state = CommandState::Exited;
+        {
+            let mut child = lock_recover(&self.child, "session.kill.child");
+            let _ = child.kill();
         }
+        let mut guard = lock_recover(&self.inner, "session.kill.state");
+        guard.state = CommandState::Exited;
+        guard.bump_version();
     }
 }
 
@@ -267,18 +537,24 @@ impl SessionManager {
     }
 
     pub fn list(&self) -> Vec<SessionSnapshot> {
-        let guard = self.sessions.lock().unwrap();
-        let mut items: Vec<SessionSnapshot> = guard.values().map(|s| s.snapshot()).collect();
+        let sessions: Vec<Arc<PtySession>> = {
+            let guard = lock_recover(&self.sessions, "session_manager.list");
+            guard.values().cloned().collect()
+        };
+        let mut items: Vec<SessionSnapshot> = sessions.iter().map(|s| s.snapshot()).collect();
         items.sort_by(|a, b| a.id.cmp(&b.id));
         items
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<PtySession>> {
-        self.sessions.lock().unwrap().get(id).cloned()
+        lock_recover(&self.sessions, "session_manager.get")
+            .get(id)
+            .cloned()
     }
 
     pub fn remove(&self, id: &str) -> bool {
-        if let Some(sess) = self.sessions.lock().unwrap().remove(id) {
+        let removed = lock_recover(&self.sessions, "session_manager.remove").remove(id);
+        if let Some(sess) = removed {
             sess.kill();
             true
         } else {
@@ -335,7 +611,7 @@ impl SessionManager {
             ShellKind::Cmd => format!("CMD ({id})"),
         });
 
-        let (tx, _) = broadcast::channel(512);
+        let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let inner = Arc::new(Mutex::new(SessionInner {
             id: id.clone(),
             title,
@@ -348,22 +624,23 @@ impl SessionManager {
             cols,
             rows,
             agent_input_locked: false,
-            parser: vt100::Parser::new(rows, cols, 1000),
-            raw_replay: Vec::with_capacity(8192),
-            clean_recent: String::new(),
-            master: pair.master,
-            writer,
-            child,
+            version: 1,
+            parser: vt100::Parser::new(rows, cols, PARSER_SCROLLBACK),
+            raw_replay: VecDeque::with_capacity(8192),
+            clean_recent: VecDeque::with_capacity(8192),
         }));
 
         spawn_pty_reader(reader, Arc::clone(&inner), tx.clone());
 
         let session = Arc::new(PtySession {
             inner,
+            master: Arc::new(Mutex::new(Box::new(pair.master))),
+            writer: Arc::new(Mutex::new(writer)),
+            child: Arc::new(Mutex::new(child)),
             tx,
             audit: self.audit.clone(),
         });
-        self.sessions.lock().unwrap().insert(id, Arc::clone(&session));
+        lock_recover(&self.sessions, "session_manager.create").insert(id, Arc::clone(&session));
         Ok(session)
     }
 }
@@ -373,53 +650,57 @@ fn spawn_pty_reader(
     inner: Arc<Mutex<SessionInner>>,
     tx: broadcast::Sender<ServerMessage>,
 ) {
+    // Stage 1: dedicated blocking reader thread drains ConPTY stdout without
+    // acquiring SessionInner, forwarding raw chunks into a bounded sync_channel.
+    let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(READER_CHANNEL_CAPACITY);
     std::thread::spawn(move || {
-        let mut scanner = OscScanner::new();
         let mut buf = [0u8; 8192];
-        let mut pending_out: Vec<u8> = Vec::with_capacity(8192);
-        let mut last_flush = Instant::now();
-        let mut last_snapshot_push = Instant::now();
-
         loop {
             match reader.read(&mut buf) {
-                Ok(0) => {
-                    let snap = {
-                        let mut guard = inner.lock().unwrap();
-                        guard.state = CommandState::Exited;
-                        guard.snapshot()
-                    };
-                    let _ = tx.send(ServerMessage::Snapshot { snapshot: snap });
-                    break;
-                }
+                Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let chunk = &buf[..n];
+                    if chunk_tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    // Stage 2: coalescer thread processes chunks and flushes pending_out on a
+    // 16ms timeout when buffered (sleeping via blocking recv() when idle).
+    std::thread::spawn(move || {
+        let mut scanner = OscScanner::new();
+        let mut text_cleaner = AnsiTextCleaner::new();
+        let mut pending_out: Vec<u8> = Vec::with_capacity(8192);
+        let mut pending_since: Option<Instant> = None;
+        let mut last_snapshot_push = Instant::now();
+        let mut last_snapshot_fp: Option<SnapshotFingerprint> = None;
+
+        loop {
+            let recv_result = match pending_since {
+                None => chunk_rx
+                    .recv()
+                    .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+                Some(since) => {
+                    let remaining = OUTPUT_COALESCE_INTERVAL.saturating_sub(since.elapsed());
+                    chunk_rx.recv_timeout(remaining)
+                }
+            };
+
+            match recv_result {
+                Ok(chunk_vec) => {
+                    let chunk = chunk_vec.as_slice();
                     let events = scanner.feed(chunk);
+                    let clean_chunk = text_cleaner.feed(chunk);
                     let mut important_event = false;
 
                     {
-                        let mut guard = inner.lock().unwrap();
-                        guard.parser.process(chunk);
-
-                        guard.raw_replay.extend_from_slice(chunk);
-                        if guard.raw_replay.len() > MAX_RAW_REPLAY_BYTES {
-                            let excess = guard.raw_replay.len() - MAX_RAW_REPLAY_BYTES;
-                            guard.raw_replay.drain(..excess);
-                        }
-
-                        let clean_chunk = strip_ansi(&String::from_utf8_lossy(chunk));
-                        if !clean_chunk.is_empty() {
-                            guard.clean_recent.push_str(&clean_chunk);
-                            if guard.clean_recent.len() > MAX_CLEAN_OUTPUT_CHARS {
-                                let cut = guard.clean_recent.len() - MAX_CLEAN_OUTPUT_CHARS;
-                                let safe_cut = guard
-                                    .clean_recent
-                                    .char_indices()
-                                    .find(|(idx, _)| *idx >= cut)
-                                    .map(|(idx, _)| idx)
-                                    .unwrap_or(0);
-                                guard.clean_recent.drain(..safe_cut);
-                            }
-                        }
+                        let mut guard = lock_recover(&inner, "pty_reader.chunk");
+                        let (rows, cols) = (guard.rows, guard.cols);
+                        safe_parser_process(&mut guard.parser, rows, cols, chunk);
+                        push_raw_replay(&mut guard.raw_replay, chunk);
+                        push_clean_recent(&mut guard.clean_recent, &clean_chunk);
 
                         for ev in events {
                             match ev {
@@ -452,28 +733,60 @@ fn spawn_pty_reader(
                         }
                     }
 
+                    if pending_out.is_empty() {
+                        pending_since = Some(Instant::now());
+                    }
                     pending_out.extend_from_slice(chunk);
-                    // 16ms frame coalescing prevents high-frequency TUI redraws from flooding Chrome.
-                    if pending_out.len() >= 4096
+
+                    // Coalesce bursts up to 64KB or 16ms so multi-MB output does not
+                    // flood the broadcast channel; flush immediately on OSC events.
+                    let should_flush = pending_out.len() >= OUTPUT_COALESCE_MAX_BYTES
                         || important_event
-                        || last_flush.elapsed() >= Duration::from_millis(16)
-                    {
-                        let data = String::from_utf8_lossy(&pending_out).into_owned();
-                        pending_out.clear();
-                        last_flush = Instant::now();
-                        let _ = tx.send(ServerMessage::Output { data });
+                        || pending_since
+                            .map(|s| s.elapsed() >= OUTPUT_COALESCE_INTERVAL)
+                            .unwrap_or(false);
+                    if should_flush {
+                        let data = drain_pending_output_utf8(&mut pending_out);
+                        pending_since = if pending_out.is_empty() {
+                            None
+                        } else {
+                            Some(Instant::now())
+                        };
+                        if !data.is_empty() {
+                            let _ = tx.send(ServerMessage::Output { data });
+                        }
                     }
 
                     if important_event || last_snapshot_push.elapsed() >= Duration::from_millis(250) {
-                        let snap = inner.lock().unwrap().snapshot();
+                        let maybe_snap = lock_recover(&inner, "pty_reader.snapshot")
+                            .snapshot_if_changed(&mut last_snapshot_fp);
                         last_snapshot_push = Instant::now();
-                        let _ = tx.send(ServerMessage::Snapshot { snapshot: snap });
+                        if let Some(snap) = maybe_snap {
+                            let _ = tx.send(ServerMessage::Snapshot { snapshot: snap });
+                        }
                     }
                 }
-                Err(_) => {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if !pending_out.is_empty() {
+                        let data = drain_pending_output_utf8(&mut pending_out);
+                        if !data.is_empty() {
+                            let _ = tx.send(ServerMessage::Output { data });
+                        }
+                    }
+                    pending_since = None;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let trailing_clean = text_cleaner.flush();
+                    if !pending_out.is_empty() {
+                        let data = String::from_utf8_lossy(&pending_out).into_owned();
+                        pending_out.clear();
+                        let _ = tx.send(ServerMessage::Output { data });
+                    }
                     let snap = {
-                        let mut guard = inner.lock().unwrap();
+                        let mut guard = lock_recover(&inner, "pty_reader.eof");
+                        push_clean_recent(&mut guard.clean_recent, &trailing_clean);
                         guard.state = CommandState::Exited;
+                        guard.bump_version();
                         guard.snapshot()
                     };
                     let _ = tx.send(ServerMessage::Snapshot { snapshot: snap });
@@ -512,6 +825,10 @@ fn build_shell_command(
         }
         ShellKind::Cmd => {
             let mut c = CommandBuilder::new("cmd.exe");
+            // Process-local PROMPT injection (no registry/profile changes):
+            // emits OSC 133;D (command finished; native cmd PROMPT has no %ERRORLEVEL% code),
+            // OSC 9;9;<cwd> via $P, and OSC 133;A via ST ($E\).
+            c.env("PROMPT", "$E]133;D$E\\$E]9;9;$P$E\\$E]133;A$E\\$P$G");
             c.arg("/K");
             c.arg("chcp 65001 >nul");
             c
@@ -577,4 +894,871 @@ export PS1='\[\033[32m\]\u@\h \[\033[33m\]\w\[\033[0m\]\n$ '
 "#;
     fs::write(&rc_path, script).map_err(|e| format!("Failed writing bash rc: {e}"))?;
     Ok(rc_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use portable_pty::{Child, ChildKiller, ExitStatus};
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Clone)]
+    struct SharedVecWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedVecWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct MockChild {
+        killed: Arc<AtomicBool>,
+    }
+
+    impl ChildKiller for MockChild {
+        fn kill(&mut self) -> std::io::Result<()> {
+            self.killed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(self.clone())
+        }
+    }
+
+    impl Child for MockChild {
+        fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+            if self.killed.load(Ordering::SeqCst) {
+                Ok(Some(ExitStatus::with_exit_code(1)))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn wait(&mut self) -> std::io::Result<ExitStatus> {
+            Ok(ExitStatus::with_exit_code(0))
+        }
+
+        fn process_id(&self) -> Option<u32> {
+            None
+        }
+
+        #[cfg(windows)]
+        fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
+            None
+        }
+    }
+
+    struct MockMaster;
+
+    impl PtyResizer for MockMaster {
+        fn resize_pty(&self, _size: PtySize) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn build_mock_session(
+        id: &str,
+        audit: AuditLogger,
+    ) -> (Arc<PtySession>, Arc<Mutex<Vec<u8>>>, Arc<AtomicBool>) {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let killed = Arc::new(AtomicBool::new(false));
+        let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let inner = Arc::new(Mutex::new(SessionInner {
+            id: id.to_string(),
+            title: format!("Test ({id})"),
+            shell: ShellKind::GitBash,
+            state: CommandState::Idle,
+            cwd: ".".to_string(),
+            last_command: None,
+            last_exit_code: None,
+            running_since: None,
+            cols: 120,
+            rows: 24,
+            agent_input_locked: false,
+            version: 1,
+            parser: vt100::Parser::new(24, 120, PARSER_SCROLLBACK),
+            raw_replay: VecDeque::new(),
+            clean_recent: VecDeque::new(),
+        }));
+
+        let session = Arc::new(PtySession {
+            inner,
+            master: Arc::new(Mutex::new(Box::new(MockMaster))),
+            writer: Arc::new(Mutex::new(Box::new(SharedVecWriter(Arc::clone(&written))))),
+            child: Arc::new(Mutex::new(Box::new(MockChild {
+                killed: Arc::clone(&killed),
+            }))),
+            tx,
+            audit,
+        });
+        (session, written, killed)
+    }
+
+    #[test]
+    fn vt100_shrink_cols_with_wide_char_at_boundary_does_not_panic() {
+        let mut parser = vt100::Parser::new(32, 120, PARSER_SCROLLBACK);
+        // 65 ASCII bytes occupy cols 0..=64; '中' occupies cols 65..=66.
+        let mut line = vec![b'a'; 65];
+        line.extend_from_slice("中".as_bytes());
+        assert!(safe_parser_process(&mut parser, 32, 120, &line));
+
+        // Shrink to 66 cols (the exact width where col 65 previously held an orphaned wide cell).
+        assert!(safe_parser_resize(&mut parser, 24, 66));
+        assert_eq!(parser.screen().size(), (24, 66));
+
+        // Feed erase/delete/overwrite sequences targeting col 65 and full screen.
+        for seq in [
+            b"\x1b[1;66H\x1b[K".as_slice(),
+            b"\x1b[1;1H\x1b[2J".as_slice(),
+            b"\x1b[1;66H\x1b[X".as_slice(),
+            b"\x1b[1;66H\x1b[P".as_slice(),
+            b"\x1b[1;66Ha".as_slice(),
+        ] {
+            assert!(safe_parser_process(&mut parser, 24, 66, seq));
+        }
+
+        // Also verify saved_pos out-of-bounds after shrinking both rows and cols.
+        let mut saved_parser = vt100::Parser::new(32, 120, PARSER_SCROLLBACK);
+        assert!(safe_parser_process(
+            &mut saved_parser,
+            32,
+            120,
+            b"\x1b[30;100H\x1b7"
+        ));
+        assert!(safe_parser_resize(&mut saved_parser, 20, 66));
+        assert!(safe_parser_process(
+            &mut saved_parser,
+            20,
+            66,
+            b"\x1b8\x1b[P\x1b[Kok"
+        ));
+    }
+
+    #[test]
+    fn safe_parser_process_catches_raw_vt100_oob_panic_and_rebuilds() {
+        let mut parser = vt100::Parser::new(24, 120, PARSER_SCROLLBACK);
+        let mut line = vec![b'a'; 65];
+        line.extend_from_slice("中".as_bytes());
+        parser.process(&line);
+        // Intentionally call raw vt100::Parser::set_size to recreate the row.rs:89:28 trigger.
+        parser.set_size(24, 66);
+
+        // safe_parser_process must catch the panic and rebuild cleanly instead of unwinding.
+        let ok = safe_parser_process(&mut parser, 24, 66, b"\x1b[1;66H\x1b[K");
+        assert!(!ok, "expected raw vt100 0.15.2 panic to be caught");
+
+        assert!(safe_parser_process(&mut parser, 24, 66, b"recovered"));
+        assert!(parser.screen().contents().contains("recovered"));
+    }
+
+    #[test]
+    fn lock_recover_recovers_poisoned_mutex() {
+        let m = Arc::new(Mutex::new(41usize));
+        let m_clone = Arc::clone(&m);
+        let res = std::thread::spawn(move || {
+            let mut g = m_clone.lock().unwrap();
+            *g = 42;
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(res.is_err());
+
+        let guard = lock_recover(&m, "test.poison");
+        assert_eq!(*guard, 42);
+    }
+
+    #[tokio::test]
+    async fn poisoned_session_recovers_and_preserves_manager_and_sibling() {
+        let tmp_dir = std::env::temp_dir().join(format!("cwt-p0-test-{}", Uuid::new_v4().simple()));
+        let audit = AuditLogger::new(tmp_dir.clone(), true);
+        let manager = SessionManager::new(tmp_dir.clone(), tmp_dir.clone(), audit.clone());
+
+        let (sess_a, written_a, killed_a) = build_mock_session("sess-a", audit.clone());
+        let (sess_b, written_b, _killed_b) = build_mock_session("sess-b", audit);
+        {
+            let mut map = lock_recover(&manager.sessions, "test.insert");
+            map.insert("sess-a".to_string(), Arc::clone(&sess_a));
+            map.insert("sess-b".to_string(), Arc::clone(&sess_b));
+        }
+
+        // Poison sess_a.inner in a background thread.
+        let inner_a = Arc::clone(&sess_a.inner);
+        let join_res = std::thread::spawn(move || {
+            let _guard = inner_a.lock().unwrap();
+            panic!("simulated panic while holding SessionInner mutex");
+        })
+        .join();
+        assert!(join_res.is_err());
+        assert!(sess_a.inner.is_poisoned());
+
+        // All session operations recover cleanly without panicking.
+        assert_eq!(sess_a.snapshot().id, "sess-a");
+        assert!(sess_a.replay_bytes().is_empty());
+        assert!(sess_a.write_raw("echo ok\r").is_ok());
+        assert!(sess_a.resize(66, 24).is_ok());
+        let run_snap = sess_a
+            .run_command("echo hi".to_string(), "unit_test".to_string())
+            .await
+            .expect("run_command should recover from poisoned mutex");
+        assert_eq!(run_snap.state, CommandState::Running);
+        assert_eq!(
+            String::from_utf8_lossy(&written_a.lock().unwrap()),
+            "echo ok\recho hi\r"
+        );
+
+        // Manager listing and sibling session remain healthy.
+        let list = manager.list();
+        assert_eq!(list.len(), 2);
+        assert!(!manager.sessions.is_poisoned());
+        assert!(sess_b.write_raw("cd\r").is_ok());
+        assert_eq!(String::from_utf8_lossy(&written_b.lock().unwrap()), "cd\r");
+
+        // Removing a poisoned session still kills its child process.
+        assert!(manager.remove("sess-a"));
+        assert!(killed_a.load(Ordering::SeqCst));
+        assert_eq!(sess_a.snapshot().state, CommandState::Exited);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn session_manager_list_releases_global_lock_before_snapshot() {
+        let tmp_dir = std::env::temp_dir().join(format!("cwt-p0-lock-{}", Uuid::new_v4().simple()));
+        let audit = AuditLogger::new(tmp_dir.clone(), true);
+        let manager = SessionManager::new(tmp_dir.clone(), tmp_dir.clone(), audit.clone());
+
+        let (sess_a, _, _) = build_mock_session("sess-a", audit.clone());
+        let (sess_b, _, _) = build_mock_session("sess-b", audit);
+        {
+            let mut map = lock_recover(&manager.sessions, "test.insert");
+            map.insert("sess-a".to_string(), Arc::clone(&sess_a));
+            map.insert("sess-b".to_string(), Arc::clone(&sess_b));
+        }
+
+        // Hold sess_a.inner so manager.list() blocks on sess_a.snapshot().
+        let hold_a = lock_recover(&sess_a.inner, "test.hold_a");
+        let manager_clone = manager.clone();
+        let list_handle = std::thread::spawn(move || manager_clone.list());
+
+        // Give the thread time to clone sessions, drop manager.sessions, and block on sess_a.
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Global sessions lock must NOT be held while list() is waiting on sess_a.snapshot().
+        assert!(
+            manager.sessions.try_lock().is_ok(),
+            "SessionManager::list must release global sessions lock before calling snapshot()"
+        );
+        assert!(manager.get("sess-b").is_some());
+
+        drop(hold_a);
+        let snaps = list_handle.join().expect("list thread should succeed");
+        assert_eq!(snaps.len(), 2);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn pty_reader_survives_vt100_panic_and_continues_streaming() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("cwt-p0-reader-{}", Uuid::new_v4().simple()));
+        let audit = AuditLogger::new(tmp_dir.clone(), true);
+        let (sess, _, _) = build_mock_session("sess-reader", audit);
+
+        // Pre-seed the raw vt100 0.15.2 corrupted wide-char state at col 65 (len 66).
+        {
+            let mut guard = lock_recover(&sess.inner, "test.seed");
+            let mut line = vec![b'a'; 65];
+            line.extend_from_slice("中".as_bytes());
+            guard.parser.process(&line);
+            guard.cols = 66;
+            guard.rows = 24;
+            guard.parser.set_size(24, 66);
+        }
+
+        // Feed a chunk that triggers row.rs:89:28 followed by normal text.
+        struct TwoChunkReader {
+            chunks: Vec<Vec<u8>>,
+            idx: usize,
+        }
+        impl Read for TwoChunkReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.idx >= self.chunks.len() {
+                    return Ok(0);
+                }
+                let data = &self.chunks[self.idx];
+                self.idx += 1;
+                let mut cur = Cursor::new(data);
+                cur.read(buf)
+            }
+        }
+
+        let reader = Box::new(TwoChunkReader {
+            chunks: vec![b"\x1b[1;66H\x1b[K".to_vec(), b"still-alive\r\n".to_vec()],
+            idx: 0,
+        });
+        spawn_pty_reader(reader, Arc::clone(&sess.inner), sess.tx.clone());
+
+        // Wait until EOF marks the session Exited (proving reader did NOT die on chunk 1).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if sess.snapshot().state == CommandState::Exited {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(!sess.inner.is_poisoned());
+        let snap = sess.snapshot();
+        assert_eq!(snap.state, CommandState::Exited);
+        assert!(snap.screen_text.contains("still-alive"));
+        assert!(snap.recent_output.contains("still-alive"));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn pending_out_timed_flush_emits_small_tail_without_follow_up() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("cwt-p1-flush-{}", Uuid::new_v4().simple()));
+        let audit = AuditLogger::new(tmp_dir.clone(), true);
+        let (sess, _, _) = build_mock_session("sess-flush", audit);
+        let mut rx = sess.subscribe();
+
+        struct ChannelReader(std::sync::mpsc::Receiver<Vec<u8>>);
+        impl Read for ChannelReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.recv() {
+                    Ok(data) => {
+                        let mut cur = Cursor::new(data);
+                        cur.read(buf)
+                    }
+                    Err(_) => Ok(0),
+                }
+            }
+        }
+
+        let (pipe_tx, pipe_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        spawn_pty_reader(
+            Box::new(ChannelReader(pipe_rx)),
+            Arc::clone(&sess.inner),
+            sess.tx.clone(),
+        );
+
+        let sent_at = Instant::now();
+        pipe_tx.send(b"x".to_vec()).expect("send single char");
+
+        // Reader remains blocked with no subsequent data or EOF; 16ms timer must flush "x".
+        let msg = tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .expect("small tail should flush within 200ms")
+            .expect("broadcast message");
+        let elapsed = sent_at.elapsed();
+
+        match msg {
+            ServerMessage::Output { data } => assert_eq!(data, "x"),
+            other => panic!("expected Output(\"x\"), got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "expected ~16ms timed flush, took {elapsed:?}"
+        );
+
+        drop(pipe_tx);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn large_output_backpressure_coalesces_and_delivers_tail_and_command_finished() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("cwt-p1-burst-{}", Uuid::new_v4().simple()));
+        let audit = AuditLogger::new(tmp_dir.clone(), true);
+        let (sess, _, _) = build_mock_session("sess-burst", audit);
+        let mut rx = sess.subscribe();
+
+        // 600 x 4KB chunks (> old 512-slot broadcast capacity) + final tail + OSC 133;D;0.
+        struct BurstReader {
+            remaining_chunks: usize,
+            tail_sent: bool,
+        }
+        impl Read for BurstReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining_chunks > 0 {
+                    self.remaining_chunks -= 1;
+                    let chunk = vec![b'A'; 4096];
+                    let mut cur = Cursor::new(chunk);
+                    return cur.read(buf);
+                }
+                if !self.tail_sent {
+                    self.tail_sent = true;
+                    let tail = b"FINAL_TAIL\n\x1b]133;D;0\x07\x1b]133;A\x07";
+                    let mut cur = Cursor::new(tail);
+                    return cur.read(buf);
+                }
+                Ok(0)
+            }
+        }
+
+        spawn_pty_reader(
+            Box::new(BurstReader {
+                remaining_chunks: 600,
+                tail_sent: false,
+            }),
+            Arc::clone(&sess.inner),
+            sess.tx.clone(),
+        );
+
+        let mut output_frames = 0usize;
+        let mut saw_tail = false;
+        let mut saw_finished_zero = false;
+        let mut saw_exited = false;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Ok(ServerMessage::Output { data })) => {
+                    output_frames += 1;
+                    if data.contains("FINAL_TAIL") {
+                        saw_tail = true;
+                    }
+                }
+                Ok(Ok(ServerMessage::Snapshot { snapshot })) => {
+                    if snapshot.last_exit_code == Some(0) && snapshot.state == CommandState::Idle {
+                        saw_finished_zero = true;
+                    }
+                    if snapshot.state == CommandState::Exited {
+                        saw_exited = true;
+                        break;
+                    }
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    let snap = sess.snapshot();
+                    if snap.last_exit_code == Some(0) {
+                        saw_finished_zero = true;
+                    }
+                    if snap.recent_output.contains("FINAL_TAIL") {
+                        saw_tail = true;
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                Err(_) => break,
+            }
+        }
+
+        assert!(saw_exited, "reader should reach EOF cleanly");
+        assert!(
+            output_frames < 300,
+            "600 x 4KB chunks should coalesce well below 600 frames, got {output_frames}"
+        );
+        assert!(saw_tail, "final tail output must not be dropped");
+        assert!(
+            saw_finished_zero,
+            "CommandFinished(0) snapshot must arrive after large burst"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn blocking_pty_write_does_not_block_inner_or_resize_under_large_output() {
+        let tmp_dir = std::env::temp_dir().join(format!("cwt-p1-conc-{}", Uuid::new_v4().simple()));
+        let audit = AuditLogger::new(tmp_dir.clone(), true);
+        let (sess, _, _) = build_mock_session("sess-conc", audit);
+
+        // Part 1: Replace writer with a blocking writer and confirm inner + resize stay unblocked.
+        struct BlockingWriter {
+            entered_tx: Option<std::sync::mpsc::Sender<()>>,
+            release_rx: std::sync::mpsc::Receiver<()>,
+        }
+        impl Write for BlockingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if let Some(tx) = self.entered_tx.take() {
+                    let _ = tx.send(());
+                }
+                let _ = self.release_rx.recv();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        {
+            let mut w = lock_recover(&sess.writer, "test.swap_writer");
+            *w = Box::new(BlockingWriter {
+                entered_tx: Some(entered_tx),
+                release_rx,
+            });
+        }
+
+        let sess_for_write = Arc::clone(&sess);
+        let write_handle = std::thread::spawn(move || sess_for_write.write_raw("blocked-input"));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("writer should enter blocking write()");
+
+        // While PTY write is blocked, SessionInner and master resize must remain completely free.
+        assert!(
+            sess.inner.try_lock().is_ok(),
+            "SessionInner lock must not be held during blocking PTY write"
+        );
+        assert_eq!(sess.snapshot().id, "sess-conc");
+        assert!(
+            sess.resize(80, 24).is_ok(),
+            "resize must not block on writer lock"
+        );
+
+        let _ = release_tx.send(());
+        write_handle
+            .join()
+            .expect("write thread join")
+            .expect("write_raw should succeed after release");
+
+        // Part 2: Restore fast writer and run concurrent write/resize/run_command during output burst.
+        let written = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut w = lock_recover(&sess.writer, "test.restore_writer");
+            *w = Box::new(SharedVecWriter(Arc::clone(&written)));
+        }
+
+        struct SteadyBurstReader(usize);
+        impl Read for SteadyBurstReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Ok(0);
+                }
+                self.0 -= 1;
+                let chunk = vec![b'B'; 4096];
+                let mut cur = Cursor::new(chunk);
+                cur.read(buf)
+            }
+        }
+
+        spawn_pty_reader(
+            Box::new(SteadyBurstReader(200)),
+            Arc::clone(&sess.inner),
+            sess.tx.clone(),
+        );
+
+        let mut tasks = Vec::new();
+        for i in 0..10u16 {
+            let s = Arc::clone(&sess);
+            tasks.push(tokio::spawn(async move {
+                let s_write = Arc::clone(&s);
+                let _ = tokio::task::spawn_blocking(move || s_write.write_raw("k")).await;
+                let s_resize = Arc::clone(&s);
+                let _ = tokio::task::spawn_blocking(move || s_resize.resize(66 + i, 24)).await;
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for t in tasks {
+                let _ = t.await;
+            }
+        })
+        .await
+        .expect("concurrent write/resize during large output must not deadlock");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn raw_replay_ring_buffer_preserves_order_and_64kb_cap() {
+        let mut replay = VecDeque::with_capacity(8192);
+        let mut expected = Vec::new();
+        for i in 0..2000usize {
+            let line = format!("line-{i:04}-payload-abcdefghijklmnopqrstuvwxyz-0123456789\n");
+            push_raw_replay(&mut replay, line.as_bytes());
+            expected.extend_from_slice(line.as_bytes());
+        }
+
+        assert_eq!(replay.len(), MAX_RAW_REPLAY_BYTES);
+        let expected_tail = &expected[expected.len() - MAX_RAW_REPLAY_BYTES..];
+        assert_eq!(
+            deque_to_lossy_string(&replay),
+            String::from_utf8_lossy(expected_tail)
+        );
+
+        // Also test single chunk exceeding 64KB.
+        let oversized: Vec<u8> = (0..(MAX_RAW_REPLAY_BYTES + 1234))
+            .map(|i| b'a' + (i % 26) as u8)
+            .collect();
+        push_raw_replay(&mut replay, &oversized);
+        assert_eq!(replay.len(), MAX_RAW_REPLAY_BYTES);
+        assert_eq!(
+            deque_to_lossy_string(&replay),
+            String::from_utf8_lossy(&oversized[1234..])
+        );
+    }
+
+    #[test]
+    fn clean_recent_truncation_keeps_32kb_cap_on_utf8_boundary() {
+        let mut recent = VecDeque::with_capacity(8192);
+        let unit = "中文测试路径🚀0123456789\n";
+        for _ in 0..3000 {
+            push_clean_recent(&mut recent, unit);
+        }
+
+        assert!(recent.len() <= MAX_CLEAN_OUTPUT_CHARS);
+        assert!(recent.len() > MAX_CLEAN_OUTPUT_CHARS - 16);
+        let out = deque_to_lossy_string(&recent);
+        assert!(!out.contains('\u{FFFD}'));
+        assert!(out.ends_with(unit));
+
+        // Single oversized multibyte chunk must also slice cleanly on UTF-8 boundary.
+        let big = "汉".repeat(MAX_CLEAN_OUTPUT_CHARS);
+        push_clean_recent(&mut recent, &big);
+        assert!(recent.len() <= MAX_CLEAN_OUTPUT_CHARS);
+        let out_big = deque_to_lossy_string(&recent);
+        assert!(!out_big.contains('\u{FFFD}'));
+        assert!(out_big.chars().all(|c| c == '汉'));
+    }
+
+    #[tokio::test]
+    async fn clean_recent_cross_chunk_utf8_and_ansi_has_no_replacement_or_leaks() {
+        let tmp_dir = std::env::temp_dir().join(format!("cwt-p2-utf8-{}", Uuid::new_v4().simple()));
+        let audit = AuditLogger::new(tmp_dir.clone(), true);
+        let (sess, _, _) = build_mock_session("sess-utf8", audit);
+        let mut rx = sess.subscribe();
+
+        // Split right inside CSI, inside multi-byte UTF-8 Chinese/emoji, and inside OSC.
+        let full = "\x1b[32m目录扫描：中文🎉\x1b[0m\x1b]9;9;C:\\测试\\目录\x07完成\r\n";
+        let chunks: Vec<Vec<u8>> = full.as_bytes().chunks(2).map(|c| c.to_vec()).collect();
+
+        struct SplitChunkReader {
+            chunks: Vec<Vec<u8>>,
+            idx: usize,
+        }
+        impl Read for SplitChunkReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.idx >= self.chunks.len() {
+                    return Ok(0);
+                }
+                let data = &self.chunks[self.idx];
+                self.idx += 1;
+                let mut cur = Cursor::new(data);
+                cur.read(buf)
+            }
+        }
+
+        spawn_pty_reader(
+            Box::new(SplitChunkReader { chunks, idx: 0 }),
+            Arc::clone(&sess.inner),
+            sess.tx.clone(),
+        );
+
+        let mut streamed_out = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
+                Ok(Ok(ServerMessage::Output { data })) => streamed_out.push_str(&data),
+                Ok(Ok(ServerMessage::Snapshot { snapshot }))
+                    if snapshot.state == CommandState::Exited =>
+                {
+                    break;
+                }
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+        }
+
+        let snap = sess.snapshot();
+        assert_eq!(snap.state, CommandState::Exited);
+        assert_eq!(snap.recent_output, "目录扫描：中文🎉完成\n");
+        assert!(!snap.recent_output.contains('\u{FFFD}'));
+        assert!(!snap.recent_output.contains('\x1b'));
+        assert!(!streamed_out.contains('\u{FFFD}'));
+        assert!(streamed_out.contains("目录扫描：中文🎉"));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn push_snapshot_broadcasts_latest_snapshot() {
+        let tmp_dir = std::env::temp_dir().join(format!("cwt-p2-snap-{}", Uuid::new_v4().simple()));
+        let audit = AuditLogger::new(tmp_dir.clone(), true);
+        let (sess, _, _) = build_mock_session("sess-snap", audit);
+        let mut rx = sess.subscribe();
+
+        sess.push_snapshot();
+        let msg = tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .expect("push_snapshot should emit within 200ms")
+            .expect("snapshot message");
+        match msg {
+            ServerMessage::Snapshot { snapshot } => {
+                assert_eq!(snapshot.id, "sess-snap");
+                assert!(snapshot.version >= 1);
+            }
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
+
+        // Calling push_snapshot again with unchanged state must still emit full snapshot
+        // (RequestSnapshot is never suppressed by periodic dedup).
+        sess.push_snapshot();
+        let msg2 = tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .expect("second push_snapshot should also emit")
+            .expect("second snapshot message");
+        match msg2 {
+            ServerMessage::Snapshot { snapshot } => assert_eq!(snapshot.id, "sess-snap"),
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn snapshot_version_increments_and_skips_unchanged_full_snapshots() {
+        let tmp_dir = std::env::temp_dir().join(format!("cwt-p3-ver-{}", Uuid::new_v4().simple()));
+        let audit = AuditLogger::new(tmp_dir.clone(), true);
+        let (sess, _, _) = build_mock_session("sess-ver", audit);
+
+        let mut last_fp: Option<SnapshotFingerprint> = None;
+
+        // First call establishes baseline and bumps version.
+        let s1 = {
+            let mut guard = lock_recover(&sess.inner, "test.ver1");
+            guard
+                .snapshot_if_changed(&mut last_fp)
+                .expect("first snapshot should emit")
+        };
+        assert_eq!(s1.version, 2);
+
+        // Second call with no state/content change must skip emitting full 32KB snapshot.
+        let s_dup = {
+            let mut guard = lock_recover(&sess.inner, "test.ver_dup");
+            guard.snapshot_if_changed(&mut last_fp)
+        };
+        assert!(s_dup.is_none(), "unchanged snapshot must be skipped");
+        assert_eq!(sess.snapshot().version, 2);
+
+        // No-op ANSI reset does not alter visible screen or recent_output -> still skipped.
+        let s_noop = {
+            let mut guard = lock_recover(&sess.inner, "test.ver_noop");
+            let (r, c) = (guard.rows, guard.cols);
+            safe_parser_process(&mut guard.parser, r, c, b"\x1b[0m");
+            guard.snapshot_if_changed(&mut last_fp)
+        };
+        assert!(
+            s_noop.is_none(),
+            "no-op escape must not emit duplicate snapshot"
+        );
+
+        // Actual content change bumps version monotonically and emits full snapshot.
+        let s2 = {
+            let mut guard = lock_recover(&sess.inner, "test.ver2");
+            push_clean_recent(&mut guard.clean_recent, "hello\n");
+            guard
+                .snapshot_if_changed(&mut last_fp)
+                .expect("changed content must emit")
+        };
+        assert_eq!(s2.version, 3);
+        assert_eq!(s2.recent_output, "hello\n");
+
+        // Status/cwd/exit_code change also bumps version and emits.
+        let s3 = {
+            let mut guard = lock_recover(&sess.inner, "test.ver3");
+            guard.last_exit_code = Some(0);
+            guard.cwd = "C:\\work".to_string();
+            guard
+                .snapshot_if_changed(&mut last_fp)
+                .expect("changed metadata must emit")
+        };
+        assert_eq!(s3.version, 4);
+        assert_eq!(s3.last_exit_code, Some(0));
+        assert_eq!(s3.cwd, "C:\\work");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn reader_skips_unchanged_250ms_snapshot_and_emits_on_change() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("cwt-p3-dedup-{}", Uuid::new_v4().simple()));
+        let audit = AuditLogger::new(tmp_dir.clone(), true);
+        let (sess, _, _) = build_mock_session("sess-dedup", audit);
+        let mut rx = sess.subscribe();
+
+        struct TimedReader(std::sync::mpsc::Receiver<Vec<u8>>);
+        impl Read for TimedReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.recv() {
+                    Ok(data) => Cursor::new(data).read(buf),
+                    Err(_) => Ok(0),
+                }
+            }
+        }
+
+        let (pipe_tx, pipe_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        spawn_pty_reader(
+            Box::new(TimedReader(pipe_rx)),
+            Arc::clone(&sess.inner),
+            sess.tx.clone(),
+        );
+
+        // Wait past initial 250ms window, then send chunk 1 ("first\n") -> emits snapshot v2.
+        tokio::time::sleep(Duration::from_millis(270)).await;
+        pipe_tx.send(b"first\n".to_vec()).unwrap();
+
+        let snap1 = loop {
+            match tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("snap1 timeout")
+                .expect("snap1 recv")
+            {
+                ServerMessage::Snapshot { snapshot } => break snapshot,
+                _ => continue,
+            }
+        };
+        assert!(snap1.recent_output.contains("first"));
+        let v1 = snap1.version;
+
+        // Wait >250ms, then send a pure no-op ANSI chunk -> must NOT broadcast a snapshot.
+        tokio::time::sleep(Duration::from_millis(270)).await;
+        pipe_tx.send(b"\x1b[0m".to_vec()).unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut unexpected_snap = false;
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(msg, ServerMessage::Snapshot { .. }) {
+                unexpected_snap = true;
+            }
+        }
+        assert!(
+            !unexpected_snap,
+            "unchanged 250ms poll should not broadcast a redundant full snapshot"
+        );
+
+        // Wait >250ms, send real output ("second\n") -> must emit snapshot with version > v1.
+        tokio::time::sleep(Duration::from_millis(270)).await;
+        pipe_tx.send(b"second\n".to_vec()).unwrap();
+
+        let snap2 = loop {
+            match tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("snap2 timeout")
+                .expect("snap2 recv")
+            {
+                ServerMessage::Snapshot { snapshot } => break snapshot,
+                _ => continue,
+            }
+        };
+        assert!(snap2.version > v1);
+        assert!(snap2.recent_output.contains("second"));
+
+        drop(pipe_tx);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
 }

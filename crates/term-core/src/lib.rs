@@ -58,6 +58,8 @@ pub struct SessionSnapshot {
     pub cols: u16,
     pub rows: u16,
     pub agent_input_locked: bool,
+    #[serde(default)]
+    pub version: u64,
     pub screen_text: String,
     pub recent_output: String,
 }
