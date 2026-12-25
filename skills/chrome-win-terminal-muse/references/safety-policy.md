@@ -9,8 +9,8 @@ Because the terminal tab bridges a web browser to the user's real local Windows 
    - Outcome: HTTP `403`, logged to `~/.chrome-win-terminal/audit.jsonl`, shown in `Security Notice`.
 
 2. **Needs Native Approval (Physical Win32 Dialog Barrier)**
-   - Remote script execution piped to shell (`| bash`, `| sh`, `| pwsh`, `| iex`, `Invoke-Expression`, `DownloadString`, `certutil -urlcache`).
-   - Destructive filesystem operations (`rm -rf`, `Remove-Item -Recurse -Force`, `del /s /q`, `format`, `diskpart`).
+   - Remote script execution piped to shell (`| bash`, `| sh`, `| pwsh`, `| iex`, `Invoke-Expression`, `DownloadString`, `certutil -urlcache`); pipe spacing is canonicalized first, so `curl x|bash` and `curl x |bash` are gated the same as `curl x | bash`.
+   - Destructive filesystem operations (`rm -rf`, `rm -r -f`, `Remove-Item -Recurse -Force` in either flag order, `del /s /q`, `format`, `diskpart`).
    - Remote/destructive Git operations (`git push`, `git reset --hard`, `git clean -fd`, `git checkout -- .`).
    - Windows system administration (`reg add/delete`, `sc config/delete`, `netsh`, `schtasks /create`, `shutdown`).
    - Outbound data uploads (`curl -X POST`, `curl --data`, `scp`, `rsync`).

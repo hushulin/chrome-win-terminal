@@ -9,7 +9,7 @@ Use this skill whenever you need to run commands on the user's local Windows mac
 
 ## Golden Rules (Never Violate)
 
-1. **NEVER type into the visual `<canvas>` terminal or guess keyboard shortcuts** (`Ctrl+W`, `Ctrl+T`, `Ctrl+C`, `Ctrl+Shift+V`, `Alt+...`). Always use the explicit **Muse Agent Control Surface** DOM controls on the right side of the page.
+1. **Prefer the explicit Muse Agent Control Surface** DOM controls on the right side of the page. Type into the visual `<canvas>` terminal only when interactive input needs it and the user authorized it; never guess keyboard shortcuts (`Ctrl+W`, `Ctrl+T`, `Ctrl+Shift+V`, `Alt+...`) — use the `Send Ctrl+C` button to interrupt.
 2. **NEVER rely on screenshot OCR to read terminal output.** Always read the clean plain-text `<pre aria-label="Terminal Output">` (`#agent-output-mirror`), which is already stripped of ANSI escape codes by the Rust daemon.
 3. **ALWAYS check session status before acting:**
    - `Status: IDLE` -> Ready to accept a command.
@@ -30,8 +30,9 @@ Follow this exact 5-step loop for every local command:
    - Focus `#agent-command-input` (`textarea[aria-label="Command Input"]`).
    - Enter the exact command (prefer single-purpose, deterministic, non-interactive commands; pass `-y` / `--non-interactive` flags when appropriate).
    - Click `Run Command` (`#agent-run-btn`).
-4. **Wait for completion**:
-   - Watch `#agent-status-badge` (`aria-label="Session Status"`) until it transitions from `RUNNING` back to `IDLE`.
+4. **Prove submission, then wait for completion**:
+   - Immediately after submitting, read `#agent-output-mirror` and `#agent-status-badge`: new output or `RUNNING` within about 10 seconds proves the command actually started. No output in 10 seconds means unsubmitted/unfocused input — check focus, press Enter, and re-read before waiting; never wait silently on typed-but-unsubmitted text, and never resend blindly (the same command must not run twice).
+   - Watch `#agent-status-badge` (`aria-label="Session Status"`) until it transitions from `RUNNING` back to `IDLE`. While an interactive agent (agy, Hermes) runs, report progress stages to the user as they happen.
    - If the command runs longer than expected without progress, click `Refresh Output` (`#agent-refresh-btn`) to inspect live output.
    - If it hangs on an interactive prompt or infinite server loop, click `Send Ctrl+C` (`#agent-interrupt-btn`).
 5. **Read output & exit code**:

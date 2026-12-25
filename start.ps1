@@ -56,13 +56,45 @@ function Resolve-LatestReleaseBinary {
     $CacheDir = Join-Path $RootDir "target\releases\$SafeTag"
     $TargetExe = Join-Path $CacheDir "term-daemon.exe"
     $MetaFile = Join-Path $CacheDir ".asset"
-    $ExpectedMeta = "$LatestTag|$($Asset.name)|$($Asset.size)"
+
+    # Verify downloads against the release SHA256SUMS.txt, not just byte size:
+    # size alone cannot detect a corrupted or substituted binary of equal length.
+    $SumsAsset = $Assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
+    if (-not $SumsAsset -or [string]::IsNullOrWhiteSpace([string]$SumsAsset.browser_download_url)) {
+        throw "Release '$LatestTag' has no SHA256SUMS.txt asset; refusing to run an unverified binary. Use -LocalBuild to compile locally."
+    }
+    try {
+        $SumsText = (Invoke-WebRequest -Uri $SumsAsset.browser_download_url -Headers $Headers -TimeoutSec 30).Content
+    } catch {
+        throw "Failed to download SHA256SUMS.txt for release '$LatestTag': $($_.Exception.Message)"
+    }
+    $ExpectedHash = $null
+    foreach ($Line in ($SumsText -split "`r?`n")) {
+        if ($Line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$' -and $Matches[2].Trim() -eq $Asset.name) {
+            $ExpectedHash = $Matches[1].ToLowerInvariant()
+            break
+        }
+    }
+    if (-not $ExpectedHash) {
+        throw "SHA256SUMS.txt for release '$LatestTag' has no entry for '$($Asset.name)'; refusing to run an unverified binary."
+    }
+    $ExpectedMeta = "$LatestTag|$($Asset.name)|$($Asset.size)|$ExpectedHash"
 
     if ((Test-Path $TargetExe) -and (Get-Item $TargetExe).Length -gt 0 -and (Test-Path $MetaFile)) {
         $CachedMeta = (Get-Content -Raw $MetaFile).Trim()
         if ($CachedMeta -eq $ExpectedMeta) {
-            Write-Host "[chrome-win-terminal] Using verified cached release $LatestTag ($($Asset.name))" -ForegroundColor Green
-            return $TargetExe
+            # For the standalone exe the cached file is the asset itself, so its
+            # hash must still match; a tampered cache falls through to re-download.
+            if ($IsZip) {
+                Write-Host "[chrome-win-terminal] Using verified cached release $LatestTag ($($Asset.name))" -ForegroundColor Green
+                return $TargetExe
+            }
+            $CachedHash = (Get-FileHash -Algorithm SHA256 -Path $TargetExe).Hash.ToLowerInvariant()
+            if ($CachedHash -eq $ExpectedHash) {
+                Write-Host "[chrome-win-terminal] Using verified cached release $LatestTag ($($Asset.name))" -ForegroundColor Green
+                return $TargetExe
+            }
+            Write-Host "[chrome-win-terminal] Cached binary hash mismatch; re-downloading $LatestTag." -ForegroundColor Yellow
         }
     }
 
@@ -86,6 +118,11 @@ function Resolve-LatestReleaseBinary {
     if ($Asset.size -and $DownloadedSize -ne [long]$Asset.size) {
         Remove-Item $TmpDownload -Force
         throw "Downloaded size mismatch for '$($Asset.name)': expected $($Asset.size) bytes, got $DownloadedSize bytes."
+    }
+    $DownloadedHash = (Get-FileHash -Algorithm SHA256 -Path $TmpDownload).Hash.ToLowerInvariant()
+    if ($DownloadedHash -ne $ExpectedHash) {
+        Remove-Item $TmpDownload -Force
+        throw "Downloaded SHA256 mismatch for '$($Asset.name)': expected $ExpectedHash, got $DownloadedHash. Refusing to run it."
     }
 
     if ($IsZip) {
