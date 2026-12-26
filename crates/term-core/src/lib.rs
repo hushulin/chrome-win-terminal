@@ -4,18 +4,13 @@ pub mod policy;
 use serde::{Deserialize, Serialize};
 
 /// Shell profile supported on local Windows host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ShellKind {
+    #[default]
     GitBash,
     Pwsh,
     Cmd,
-}
-
-impl Default for ShellKind {
-    fn default() -> Self {
-        Self::GitBash
-    }
 }
 
 /// High-level execution state exposed to both humans and the Muse Chrome Extension DOM.
