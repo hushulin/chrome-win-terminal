@@ -29,8 +29,8 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      # Formatting gate deferred: existing code is not rustfmt-clean yet;
-      # enabling it needs a separate repo-wide cargo fmt change.
+      - name: Check formatting
+        run: cargo fmt --all -- --check
 
       - name: Clippy (term-core, term-daemon)
         run: cargo clippy -p term-core -p term-daemon --all-targets --locked -- -D warnings
