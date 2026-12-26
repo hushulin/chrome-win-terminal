@@ -118,7 +118,10 @@ async fn health() -> impl IntoResponse {
 }
 
 async fn serve_index(State(state): State<Arc<AppState>>) -> Response {
-    serve_static_file(&state.web_dir.join("index.html"), "text/html; charset=utf-8")
+    serve_static_file(
+        &state.web_dir.join("index.html"),
+        "text/html; charset=utf-8",
+    )
 }
 
 async fn serve_css(State(state): State<Arc<AppState>>) -> Response {
@@ -132,10 +135,7 @@ async fn serve_js(State(state): State<Arc<AppState>>) -> Response {
     )
 }
 
-async fn serve_vendor(
-    State(state): State<Arc<AppState>>,
-    Path(file): Path<String>,
-) -> Response {
+async fn serve_vendor(State(state): State<Arc<AppState>>, Path(file): Path<String>) -> Response {
     if file.contains("..") || file.contains('/') || file.contains('\\') {
         return StatusCode::BAD_REQUEST.into_response();
     }

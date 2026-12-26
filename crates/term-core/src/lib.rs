@@ -88,10 +88,7 @@ pub enum ServerMessage {
     /// Periodic / event-driven structured snapshot for the Muse DOM mirror.
     Snapshot { snapshot: SessionSnapshot },
     /// Policy or approval event notice.
-    Notice {
-        level: String,
-        message: String,
-    },
+    Notice { level: String, message: String },
     /// Error response.
     Error { message: String },
 }
