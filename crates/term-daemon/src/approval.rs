@@ -56,7 +56,11 @@ impl AuditLogger {
             outcome,
         };
         if let Ok(line) = serde_json::to_string(&rec) {
-            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) {
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+            {
                 let _ = writeln!(f, "{line}");
             }
         }
@@ -73,9 +77,11 @@ impl AuditLogger {
         if self.headless_deny {
             return false;
         }
-        tokio::task::spawn_blocking(move || show_native_dialog(&session_title, &cwd, &command, &reason))
-            .await
-            .unwrap_or(false)
+        tokio::task::spawn_blocking(move || {
+            show_native_dialog(&session_title, &cwd, &command, &reason)
+        })
+        .await
+        .unwrap_or(false)
     }
 }
 
@@ -101,7 +107,14 @@ fn show_native_dialog(session_title: &str, cwd: &str, command: &str, reason: &st
     let body_w: Vec<u16> = OsStr::new(&body).encode_wide().chain(Some(0)).collect();
 
     let flags = MB_YESNO | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND | MB_DEFBUTTON2;
-    let res = unsafe { MessageBoxW(std::ptr::null_mut(), body_w.as_ptr(), title_w.as_ptr(), flags) };
+    let res = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            body_w.as_ptr(),
+            title_w.as_ptr(),
+            flags,
+        )
+    };
     res == IDYES
 }
 

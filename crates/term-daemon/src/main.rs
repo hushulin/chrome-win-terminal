@@ -124,7 +124,10 @@ async fn main() {
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let token_path = dir.join("token");
     if let Err(e) = fs::write(&token_path, &token) {
-        eprintln!("Warning: failed writing token file {}: {e}", token_path.display());
+        eprintln!(
+            "Warning: failed writing token file {}: {e}",
+            token_path.display()
+        );
     }
 
     let audit = AuditLogger::new(dir.clone(), args.headless_deny);
@@ -155,7 +158,10 @@ async fn main() {
     tracing::info!(backend = %conpty_backend, "ConPTY backend detected");
 
     println!("============================================================");
-    println!("Chrome Win Terminal Daemon listening on http://127.0.0.1:{}", args.port);
+    println!(
+        "Chrome Win Terminal Daemon listening on http://127.0.0.1:{}",
+        args.port
+    );
     println!("Open URL: http://127.0.0.1:{}/#token={}", args.port, token);
     println!("Token file: {}", token_path.display());
     println!("Audit log:  {}", dir.join("audit.jsonl").display());

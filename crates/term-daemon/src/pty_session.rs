@@ -386,7 +386,11 @@ impl PtySession {
     }
 
     /// Structured command submission used by Muse Chrome Extension / Agent Control Panel.
-    pub async fn run_command(&self, command: String, source: String) -> Result<SessionSnapshot, String> {
+    pub async fn run_command(
+        &self,
+        command: String,
+        source: String,
+    ) -> Result<SessionSnapshot, String> {
         let trimmed = command.trim().to_string();
         if trimmed.is_empty() {
             return Err("Command is empty.".to_string());
@@ -437,7 +441,12 @@ impl PtySession {
 
                 let approved = self
                     .audit
-                    .request_native_approval(title, cwd.clone(), trimmed.clone(), decision.reason.clone())
+                    .request_native_approval(
+                        title,
+                        cwd.clone(),
+                        trimmed.clone(),
+                        decision.reason.clone(),
+                    )
                     .await;
 
                 if !approved {
@@ -757,7 +766,8 @@ fn spawn_pty_reader(
                         }
                     }
 
-                    if important_event || last_snapshot_push.elapsed() >= Duration::from_millis(250) {
+                    if important_event || last_snapshot_push.elapsed() >= Duration::from_millis(250)
+                    {
                         let maybe_snap = lock_recover(&inner, "pty_reader.snapshot")
                             .snapshot_if_changed(&mut last_snapshot_fp);
                         last_snapshot_push = Instant::now();
@@ -804,8 +814,9 @@ fn build_shell_command(
 ) -> Result<CommandBuilder, String> {
     let mut cmd = match shell {
         ShellKind::GitBash => {
-            let bash_exe = resolve_git_bash()
-                .ok_or_else(|| "Git Bash (bash.exe) not found on this Windows machine.".to_string())?;
+            let bash_exe = resolve_git_bash().ok_or_else(|| {
+                "Git Bash (bash.exe) not found on this Windows machine.".to_string()
+            })?;
             let rc_path = write_bash_integration_rc(state_dir)?;
             let mut c = CommandBuilder::new(bash_exe);
             c.arg("--rcfile");
