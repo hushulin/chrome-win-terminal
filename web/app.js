@@ -1,5 +1,20 @@
 (() => {
   const TOKEN_KEY = "cwt_daemon_token";
+  const DEFAULT_INSTANCE = "default";
+  const BASE_DOCUMENT_TITLE = document.title || "Local Windows Terminal (Chrome + Muse)";
+
+  function resolveInstance() {
+    const params = new URLSearchParams(window.location.search || "");
+    const raw = params.get("instance");
+    const trimmed = raw ? raw.trim() : "";
+    if (!trimmed) {
+      return { owner: DEFAULT_INSTANCE, isExplicit: false };
+    }
+    return { owner: trimmed, isExplicit: true };
+  }
+
+  const instanceCtx = resolveInstance();
+  const instanceOwner = instanceCtx.owner;
 
   const els = {
     tabList: document.getElementById("tab-list"),
@@ -19,6 +34,8 @@
     runBtn: document.getElementById("agent-run-btn"),
     interruptBtn: document.getElementById("agent-interrupt-btn"),
     refreshBtn: document.getElementById("agent-refresh-btn"),
+    historyList: document.getElementById("agent-history-list"),
+    historyCount: document.getElementById("agent-history-count"),
     outputMirror: document.getElementById("agent-output-mirror"),
     viewRecentBtn: document.getElementById("view-mode-recent-btn"),
     viewScreenBtn: document.getElementById("view-mode-screen-btn"),
@@ -39,6 +56,7 @@
   let viewMode = "recent"; // "recent" | "screen"
   let resizeDebounce = null;
   let lastTabsSignature = null;
+  let lastHistorySignature = null;
   let lastStatusState = null;
   let lastStatusText = null;
   let lastExitCodeText = null;
@@ -52,6 +70,18 @@
   let lastAppliedVersion = 0;
   let pendingSnapshot = null;
   let snapshotRafId = null;
+
+  function updateDocumentTitle() {
+    if (instanceOwner !== DEFAULT_INSTANCE) {
+      document.title = `[${instanceOwner}] ${BASE_DOCUMENT_TITLE}`;
+    } else {
+      document.title = BASE_DOCUMENT_TITLE;
+    }
+  }
+
+  function defaultBootstrapShell() {
+    return instanceCtx.isExplicit ? "pwsh" : "git_bash";
+  }
 
   function extractToken() {
     const hash = window.location.hash || "";
@@ -204,6 +234,103 @@
     });
   }
 
+  function formatHistoryTime(isoString) {
+    if (!isoString) return "--:--:--";
+    const dt = new Date(isoString);
+    if (Number.isNaN(dt.getTime())) {
+      return isoString;
+    }
+    return dt.toLocaleTimeString([], {
+      hour12: false,
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  }
+
+  function formatHistoryStatus(entry) {
+    const status = (entry && entry.status) || "running";
+    if (status === "running") {
+      return { label: "RUNNING", cls: "history-status-running" };
+    }
+    if (status === "blocked") {
+      return { label: "BLOCKED", cls: "history-status-blocked" };
+    }
+    if (status === "denied") {
+      return { label: "DENIED", cls: "history-status-denied" };
+    }
+    if (entry && entry.exit_code != null) {
+      if (entry.exit_code === 0) {
+        return { label: "OK 0", cls: "history-status-ok" };
+      }
+      return { label: `EXIT ${entry.exit_code}`, cls: "history-status-fail" };
+    }
+    return { label: "FINISHED", cls: "history-status-ok" };
+  }
+
+  function renderHistory(snap, force = false) {
+    if (!els.historyList) return;
+    const history = Array.isArray(snap && snap.command_history)
+      ? snap.command_history
+      : [];
+    const signature =
+      `${(snap && snap.id) || ""}|${history.length}|` +
+      history
+        .map((h) => `${h.id}:${h.status}:${h.exit_code ?? ""}:${h.finished_at ?? ""}`)
+        .join("|");
+    if (!force && signature === lastHistorySignature) {
+      return;
+    }
+    lastHistorySignature = signature;
+
+    if (els.historyCount) {
+      els.historyCount.textContent = String(history.length);
+    }
+
+    els.historyList.innerHTML = "";
+    if (history.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "history-empty";
+      empty.textContent = "No agent commands run in this session yet.";
+      els.historyList.appendChild(empty);
+      return;
+    }
+
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+      const entry = history[i];
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "history-item";
+      item.setAttribute("role", "listitem");
+      item.title = entry.command || "";
+
+      const timeEl = document.createElement("span");
+      timeEl.className = "history-time";
+      timeEl.textContent = formatHistoryTime(entry.started_at);
+
+      const badgeInfo = formatHistoryStatus(entry);
+      const statusEl = document.createElement("span");
+      statusEl.className = `history-status ${badgeInfo.cls}`;
+      statusEl.textContent = badgeInfo.label;
+
+      const cmdEl = document.createElement("span");
+      cmdEl.className = "history-cmd";
+      cmdEl.textContent = (entry.command || "").replace(/\r?\n/g, " ↵ ");
+      cmdEl.title = entry.command || "";
+
+      item.appendChild(timeEl);
+      item.appendChild(statusEl);
+      item.appendChild(cmdEl);
+
+      item.onclick = () => {
+        els.cmdInput.value = entry.command || "";
+        els.cmdInput.focus();
+      };
+
+      els.historyList.appendChild(item);
+    }
+  }
+
   function scheduleApplySnapshot(snap) {
     // Version-based deduplication for WS snapshots (backward compatible when version is absent/0).
     if (
@@ -260,10 +387,11 @@
     const idx = sessions.findIndex((s) => s.id === snap.id);
     if (idx >= 0) {
       sessions[idx] = snap;
-    } else {
+    } else if (!snap.owner || snap.owner === instanceOwner) {
       sessions.push(snap);
     }
     renderTabs();
+    renderHistory(snap, force);
 
     // Update semantic DOM status badge only when state/text changes
     const state = snap.state || "IDLE";
@@ -407,6 +535,7 @@
     activeSessionId = id;
     lastAppliedSessionId = null;
     lastAppliedVersion = 0;
+    lastHistorySignature = null;
     lastMirrorText = null;
     hasRenderedMirror = false;
     lastFallbackText = null;
@@ -428,7 +557,7 @@
       const rows = term ? term.rows : 32;
       const snap = await api("/api/sessions", {
         method: "POST",
-        body: JSON.stringify({ shell, cols, rows }),
+        body: JSON.stringify({ shell, owner: instanceOwner, cols, rows }),
       });
       sessions.push(snap);
       await selectSession(snap.id);
@@ -445,7 +574,7 @@
         if (sessions.length > 0) {
           await selectSession(sessions[0].id);
         } else {
-          await createSession("git_bash");
+          await createSession(defaultBootstrapShell());
         }
       } else {
         renderTabs();
@@ -469,6 +598,9 @@
       applySnapshot(snap);
     } catch (e) {
       showNotice(e.message, "error");
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        refreshSnapshot();
+      }
     }
   }
 
@@ -508,15 +640,16 @@
   }
 
   async function bootstrap() {
+    updateDocumentTitle();
     if (!token) {
       showAuthModal();
       return;
     }
     hideAuthModal();
     try {
-      sessions = await api("/api/sessions");
+      sessions = await api(`/api/sessions?owner=${encodeURIComponent(instanceOwner)}`);
       if (sessions.length === 0) {
-        await createSession("git_bash");
+        await createSession(defaultBootstrapShell());
       } else {
         await selectSession(sessions[0].id);
       }
@@ -591,10 +724,12 @@
 
   // Expose structured helper on window for debugging / local inspection.
   window.__cwt = {
+    getInstance: () => instanceOwner,
     getSnapshot: () => activeSnapshot,
     refresh: refreshSnapshot,
   };
 
+  updateDocumentTitle();
   initVisualTerminal();
   bootstrap();
 })();

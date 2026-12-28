@@ -59,6 +59,21 @@
           ></textarea>
         </div>
 
+        <div class="agent-section agent-history-section">
+          <div class="section-header">
+            <span class="section-title">Command History</span>
+            <span id="agent-history-count" class="history-count" aria-label="Command History Count">0</span>
+          </div>
+          <div
+            id="agent-history-list"
+            class="history-list"
+            role="list"
+            aria-label="Command History"
+          >
+            <div class="history-empty">No agent commands run in this session yet.</div>
+          </div>
+        </div>
+
         <div class="agent-section agent-output-section">
           <div class="section-header">
             <span class="section-title">Terminal Output (Clean Plain Text Mirror)</span>

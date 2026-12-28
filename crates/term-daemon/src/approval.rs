@@ -18,6 +18,7 @@ pub struct AuditLogger {
 #[derive(Serialize)]
 struct AuditRecord<'a> {
     ts: String,
+    owner: &'a str,
     session_id: &'a str,
     source: &'a str,
     cwd: &'a str,
@@ -36,8 +37,10 @@ impl AuditLogger {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn log(
         &self,
+        owner: &str,
         session_id: &str,
         source: &str,
         cwd: &str,
@@ -47,6 +50,7 @@ impl AuditLogger {
     ) {
         let rec = AuditRecord {
             ts: Utc::now().to_rfc3339(),
+            owner,
             session_id,
             source,
             cwd,
@@ -69,6 +73,8 @@ impl AuditLogger {
     /// Pop a native OS confirmation dialog that browser extensions cannot click.
     pub async fn request_native_approval(
         &self,
+        owner: String,
+        session_id: String,
         session_title: String,
         cwd: String,
         command: String,
@@ -78,15 +84,42 @@ impl AuditLogger {
             return false;
         }
         tokio::task::spawn_blocking(move || {
-            show_native_dialog(&session_title, &cwd, &command, &reason)
+            show_native_dialog(&owner, &session_id, &session_title, &cwd, &command, &reason)
         })
         .await
         .unwrap_or(false)
     }
 }
 
+pub(crate) fn format_approval_dialog_body(
+    owner: &str,
+    session_id: &str,
+    session_title: &str,
+    cwd: &str,
+    command: &str,
+    reason: &str,
+) -> String {
+    format!(
+        "A high-risk command was submitted from Chrome / AI Agent.\n\n\
+         Owner: {owner}\n\
+         Session ID: {session_id}\n\
+         Session: {session_title}\n\
+         CWD: {cwd}\n\
+         Reason: {reason}\n\n\
+         Command:\n{command}\n\n\
+         Allow execution on local host?"
+    )
+}
+
 #[cfg(windows)]
-fn show_native_dialog(session_title: &str, cwd: &str, command: &str, reason: &str) -> bool {
+fn show_native_dialog(
+    owner: &str,
+    session_id: &str,
+    session_title: &str,
+    cwd: &str,
+    command: &str,
+    reason: &str,
+) -> bool {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -94,14 +127,7 @@ fn show_native_dialog(session_title: &str, cwd: &str, command: &str, reason: &st
     };
 
     let title = "Chrome Win Terminal — Native Security Approval";
-    let body = format!(
-        "A high-risk command was submitted from Chrome / AI Agent.\n\n\
-         Session: {session_title}\n\
-         CWD: {cwd}\n\
-         Reason: {reason}\n\n\
-         Command:\n{command}\n\n\
-         Allow execution on local host?"
-    );
+    let body = format_approval_dialog_body(owner, session_id, session_title, cwd, command, reason);
 
     let title_w: Vec<u16> = OsStr::new(title).encode_wide().chain(Some(0)).collect();
     let body_w: Vec<u16> = OsStr::new(&body).encode_wide().chain(Some(0)).collect();
@@ -119,6 +145,68 @@ fn show_native_dialog(session_title: &str, cwd: &str, command: &str, reason: &st
 }
 
 #[cfg(not(windows))]
-fn show_native_dialog(_session_title: &str, _cwd: &str, _command: &str, _reason: &str) -> bool {
+fn show_native_dialog(
+    _owner: &str,
+    _session_id: &str,
+    _session_title: &str,
+    _cwd: &str,
+    _command: &str,
+    _reason: &str,
+) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use term_core::RiskLevel;
+    use uuid::Uuid;
+
+    #[test]
+    fn approval_dialog_body_includes_owner_and_session_id() {
+        let body = format_approval_dialog_body(
+            "codegraph",
+            "a1b2c3d4",
+            "[codegraph] PowerShell 7 (a1b2c3d4)",
+            "C:\\work",
+            "git push origin main",
+            "Mutates remote Git history",
+        );
+        assert!(body.contains("Owner: codegraph"));
+        assert!(body.contains("Session ID: a1b2c3d4"));
+        assert!(body.contains("Session: [codegraph] PowerShell 7 (a1b2c3d4)"));
+        assert!(body.contains("git push origin main"));
+    }
+
+    #[test]
+    fn audit_log_writes_owner_and_session_id_jsonl() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("cwt-audit-owner-{}", Uuid::new_v4().simple()));
+        let logger = AuditLogger::new(tmp_dir.clone(), true);
+        let decision = PolicyDecision {
+            level: RiskLevel::Blocked,
+            reason: "Sensitive key".to_string(),
+            matched_rule: Some("credential_exfil".to_string()),
+        };
+
+        logger.log(
+            "codegraph",
+            "sess-99",
+            "chrome_agent_ui",
+            "C:\\repo",
+            "cat ~/.ssh/id_rsa",
+            &decision,
+            "blocked",
+        );
+
+        let content = fs::read_to_string(tmp_dir.join("audit.jsonl")).expect("audit.jsonl exists");
+        let parsed: serde_json::Value =
+            serde_json::from_str(content.trim()).expect("valid JSONL record");
+        assert_eq!(parsed["owner"], "codegraph");
+        assert_eq!(parsed["session_id"], "sess-99");
+        assert_eq!(parsed["outcome"], "blocked");
+        assert_eq!(parsed["source"], "chrome_agent_ui");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
 }
