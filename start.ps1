@@ -99,7 +99,14 @@ function Resolve-LatestReleaseBinary {
         throw "Release '$LatestTag' has no SHA256SUMS.txt asset; refusing to run an unverified binary. Use -LocalBuild to compile locally."
     }
     try {
-        $SumsText = (Invoke-WebRequest -Uri $SumsAsset.browser_download_url -Headers $Headers -TimeoutSec 30).Content
+        $SumsContent = (Invoke-WebRequest -Uri $SumsAsset.browser_download_url -Headers $Headers -TimeoutSec 30).Content
+        # PowerShell 7 returns byte[] for application/octet-stream responses
+        # (GitHub release assets); decode before parsing or no line matches.
+        $SumsText = if ($SumsContent -is [byte[]]) {
+            [System.Text.Encoding]::UTF8.GetString($SumsContent)
+        } else {
+            [string]$SumsContent
+        }
     } catch {
         throw "Failed to download SHA256SUMS.txt for release '$LatestTag': $($_.Exception.Message)"
     }
@@ -111,7 +118,9 @@ function Resolve-LatestReleaseBinary {
         }
     }
     if (-not $ExpectedHash) {
-        throw "SHA256SUMS.txt for release '$LatestTag' has no entry for '$($Asset.name)'; refusing to run an unverified binary."
+        $Preview = ($SumsText -replace '\s+', ' ').Trim()
+        if ($Preview.Length -gt 200) { $Preview = $Preview.Substring(0, 200) }
+        throw "SHA256SUMS.txt for release '$LatestTag' has no entry for '$($Asset.name)'; refusing to run an unverified binary. Sums preview: $Preview"
     }
     $ExpectedMeta = "$LatestTag|$($Asset.name)|$($Asset.size)|$ExpectedHash"
 
