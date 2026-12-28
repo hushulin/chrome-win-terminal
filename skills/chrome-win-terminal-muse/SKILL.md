@@ -58,6 +58,12 @@ When running a local CLI agent (such as `muse` CLI) on the same Windows host, it
 - `GET http://127.0.0.1:17890/api/sessions/<id>` -> read `state`, `last_exit_code`, `cwd`, `recent_output`, `screen_text`
 - `POST http://127.0.0.1:17890/api/sessions/<id>/interrupt`
 
+## Multi-Instance & Command History (v0.1.3+)
+
+- A tab URL may carry `?instance=<name>`: that tab only sees sessions owned by that instance. Different chats/agents should use different instance names so locks, output, approvals, and history never collide. A tab without the parameter uses instance `default`.
+- If your instance has no session yet, the UI auto-creates a PowerShell 7 session — do not reuse another instance's session.
+- The **History** section lists the current session's latest agent commands (status + exit code, including blocked/denied). Check it to see what already ran before resubmitting anything; clicking an entry only fills the input, it does not execute.
+
 ## Reference Files
 
 - Exact DOM selectors, ARIA labels, and state transitions: [references/dom-contract.md](references/dom-contract.md)

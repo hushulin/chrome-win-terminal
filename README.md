@@ -29,6 +29,25 @@ Options:
 - `.\start.ps1 -Shell pwsh` — start with PowerShell 7 instead of Git Bash
 - `.\start.ps1 -Port 17890 -Cwd C:\path\to\workspace` — custom port or starting directory
 - `.\start.ps1 -NoBrowser` — start daemon only and print the tokenized URL
+- `.\start.ps1 -Instance <name>` — open a tab scoped to instance `<name>` (see Multi-Instance below); if the daemon is already running this only opens a tab, it never restarts it
+
+## Multi-Instance (v0.1.3+)
+
+One daemon, many isolated instances. Each browser tab can carry an instance name via `?instance=<name>`; sessions belong to an instance (`owner`) and a tab only sees its own instance's sessions, lock state, output mirror, approval banner, and command history — so several agents/chats can share one daemon without stepping on each other.
+
+- Open `http://127.0.0.1:17890/?instance=work` (plus the `#token=...` fragment) or run `.\start.ps1 -Instance work`.
+- An instance with no sessions auto-creates a PowerShell 7 session; it never grabs another instance's session.
+- Page title and the native approval dialog show the instance name, so you know which agent is asking.
+- Opening without `?instance=` keeps the legacy behavior (instance `default`).
+- REST: `GET /api/sessions?owner=<name>` filters by instance; session creation accepts an `owner` field.
+
+## Run Command History (v0.1.3+)
+
+The Agent Control Surface shows a **History** section for the current session: the latest 100 agent-submitted commands with source, instance, start/finish time, status (`running` / `finished` / `blocked` / `denied`), and exit code — blocked and denied commands are recorded too. Newest first; clicking an entry fills the command input without executing it. History lives in daemon memory (survives page refresh, not daemon restart); the full audit trail remains in `~/.chrome-win-terminal/audit.jsonl`.
+
+## Daemon Lifecycle
+
+`term-daemon.exe` is a resident user-session process (not a Windows service, no autostart, no keepalive). It starts only when you run `start.ps1`; closing Chrome tabs does not stop it; after a reboot or crash, run `start.ps1` again. To upgrade: stop the `term-daemon` process, then run `start.ps1` — it downloads and SHA256-verifies the latest Release binary.
 
 ## Security Notes
 
