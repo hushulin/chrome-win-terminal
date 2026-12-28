@@ -2,6 +2,7 @@
 //! OSC 133/9;9 shell integration, and 16ms output coalescing.
 
 use crate::approval::AuditLogger;
+use chrono::Utc;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
@@ -14,12 +15,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use term_core::osc::{AnsiTextCleaner, OscEvent, OscScanner};
 use term_core::policy::evaluate_command;
-use term_core::{CommandState, RiskLevel, ServerMessage, SessionSnapshot, ShellKind};
+use term_core::{
+    normalize_owner, CommandHistoryEntry, CommandRunStatus, CommandState, RiskLevel, ServerMessage,
+    SessionSnapshot, ShellKind, DEFAULT_OWNER,
+};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
 const MAX_RAW_REPLAY_BYTES: usize = 64 * 1024;
 const MAX_CLEAN_OUTPUT_CHARS: usize = 32 * 1024;
+pub(crate) const MAX_COMMAND_HISTORY: usize = 100;
 // Snapshot only reads visible screen (`screen().contents()`); browser scrollback is owned
 // by xterm.js (5000 lines) and reconnect history by raw_replay (64KB). Keeping 0 avoids
 // ~3.8MB/session scrollback retention and per-line VecDeque<Row> churn in vt100::Grid::scroll_up.
@@ -179,8 +184,22 @@ fn safe_parser_resize(parser: &mut vt100::Parser, rows: u16, cols: u16) -> bool 
     true
 }
 
+pub(crate) fn default_session_title(shell: ShellKind, id: &str, owner: &str) -> String {
+    let base = match shell {
+        ShellKind::GitBash => format!("Git Bash ({id})"),
+        ShellKind::Pwsh => format!("PowerShell 7 ({id})"),
+        ShellKind::Cmd => format!("CMD ({id})"),
+    };
+    if owner == DEFAULT_OWNER {
+        base
+    } else {
+        format!("[{owner}] {base}")
+    }
+}
+
 struct SessionInner {
     id: String,
+    owner: String,
     title: String,
     shell: ShellKind,
     state: CommandState,
@@ -195,6 +214,9 @@ struct SessionInner {
     parser: vt100::Parser,
     raw_replay: VecDeque<u8>,
     clean_recent: VecDeque<u8>,
+    command_history: VecDeque<CommandHistoryEntry>,
+    next_run_id: u64,
+    active_run_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,6 +232,8 @@ struct SnapshotFingerprint {
     screen_hash: u64,
     recent_len: usize,
     recent_hash: u64,
+    history_len: usize,
+    history_hash: u64,
 }
 
 fn hash_str(s: &str) -> u64 {
@@ -218,10 +242,66 @@ fn hash_str(s: &str) -> u64 {
     hasher.finish()
 }
 
+fn hash_history(entries: &[CommandHistoryEntry]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for entry in entries {
+        entry.id.hash(&mut hasher);
+        entry.status.hash(&mut hasher);
+        entry.exit_code.hash(&mut hasher);
+        entry.finished_at.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 impl SessionInner {
     fn bump_version(&mut self) -> u64 {
         self.version = self.version.saturating_add(1);
         self.version
+    }
+
+    fn record_history_entry(
+        &mut self,
+        command: String,
+        source: String,
+        started_at: String,
+        finished_at: Option<String>,
+        status: CommandRunStatus,
+        exit_code: Option<i32>,
+    ) -> u64 {
+        let id = self.next_run_id;
+        self.next_run_id = self.next_run_id.saturating_add(1);
+        if self.command_history.len() >= MAX_COMMAND_HISTORY {
+            self.command_history.pop_front();
+        }
+        self.command_history.push_back(CommandHistoryEntry {
+            id,
+            command,
+            source,
+            owner: self.owner.clone(),
+            started_at,
+            finished_at,
+            status,
+            exit_code,
+        });
+        id
+    }
+
+    fn finish_active_run(&mut self, exit_code: Option<i32>) -> bool {
+        let Some(run_id) = self.active_run_id.take() else {
+            return false;
+        };
+        if let Some(entry) = self
+            .command_history
+            .iter_mut()
+            .rev()
+            .find(|e| e.id == run_id)
+        {
+            entry.status = CommandRunStatus::Finished;
+            entry.finished_at = Some(Utc::now().to_rfc3339());
+            entry.exit_code = exit_code;
+            return true;
+        }
+        false
     }
 
     fn snapshot_fingerprint(snap: &SessionSnapshot) -> SnapshotFingerprint {
@@ -237,6 +317,8 @@ impl SessionInner {
             screen_hash: hash_str(&snap.screen_text),
             recent_len: snap.recent_output.len(),
             recent_hash: hash_str(&snap.recent_output),
+            history_len: snap.command_history.len(),
+            history_hash: hash_history(&snap.command_history),
         }
     }
 
@@ -270,6 +352,7 @@ impl SessionInner {
             });
         SessionSnapshot {
             id: self.id.clone(),
+            owner: self.owner.clone(),
             title: self.title.clone(),
             shell: self.shell,
             state: self.state,
@@ -283,6 +366,7 @@ impl SessionInner {
             version: self.version,
             screen_text,
             recent_output: deque_to_lossy_string(&self.clean_recent),
+            command_history: self.command_history.iter().cloned().collect(),
         }
     }
 }
@@ -309,6 +393,14 @@ pub struct PtySession {
 impl PtySession {
     pub fn snapshot(&self) -> SessionSnapshot {
         lock_recover(&self.inner, "session.snapshot").snapshot()
+    }
+
+    pub fn command_history(&self) -> Vec<CommandHistoryEntry> {
+        lock_recover(&self.inner, "session.command_history")
+            .command_history
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn push_snapshot(&self) {
@@ -396,10 +488,11 @@ impl PtySession {
             return Err("Command is empty.".to_string());
         }
 
-        let (session_id, title, cwd, locked, exited) = {
+        let (session_id, owner, title, cwd, locked, exited) = {
             let guard = lock_recover(&self.inner, "session.run_command.preflight");
             (
                 guard.id.clone(),
+                guard.owner.clone(),
                 guard.title.clone(),
                 guard.cwd.clone(),
                 guard.agent_input_locked,
@@ -414,12 +507,34 @@ impl PtySession {
             return Err("Agent input is locked by the user. Unlock Agent Mode first.".to_string());
         }
 
+        let submitted_at = Utc::now().to_rfc3339();
         let decision = evaluate_command(&trimmed);
         match decision.level {
             RiskLevel::Blocked => {
-                self.audit
-                    .log(&session_id, &source, &cwd, &trimmed, &decision, "blocked");
+                self.audit.log(
+                    &owner,
+                    &session_id,
+                    &source,
+                    &cwd,
+                    &trimmed,
+                    &decision,
+                    "blocked",
+                );
+                let snap = {
+                    let mut guard = lock_recover(&self.inner, "session.run_command.blocked");
+                    guard.record_history_entry(
+                        trimmed.clone(),
+                        source.clone(),
+                        submitted_at.clone(),
+                        Some(submitted_at),
+                        CommandRunStatus::Blocked,
+                        None,
+                    );
+                    guard.bump_version();
+                    guard.snapshot()
+                };
                 let msg = format!("Blocked by security policy: {}", decision.reason);
+                let _ = self.tx.send(ServerMessage::Snapshot { snapshot: snap });
                 let _ = self.tx.send(ServerMessage::Notice {
                     level: "error".to_string(),
                     message: msg.clone(),
@@ -442,6 +557,8 @@ impl PtySession {
                 let approved = self
                     .audit
                     .request_native_approval(
+                        owner.clone(),
+                        session_id.clone(),
                         title,
                         cwd.clone(),
                         trimmed.clone(),
@@ -450,14 +567,30 @@ impl PtySession {
                     .await;
 
                 if !approved {
+                    let denied_at = Utc::now().to_rfc3339();
                     let snap = {
                         let mut guard = lock_recover(&self.inner, "session.run_command.denied");
                         guard.state = CommandState::Idle;
+                        guard.record_history_entry(
+                            trimmed.clone(),
+                            source.clone(),
+                            submitted_at,
+                            Some(denied_at),
+                            CommandRunStatus::Denied,
+                            None,
+                        );
                         guard.bump_version();
                         guard.snapshot()
                     };
-                    self.audit
-                        .log(&session_id, &source, &cwd, &trimmed, &decision, "denied");
+                    self.audit.log(
+                        &owner,
+                        &session_id,
+                        &source,
+                        &cwd,
+                        &trimmed,
+                        &decision,
+                        "denied",
+                    );
                     let _ = self.tx.send(ServerMessage::Snapshot { snapshot: snap });
                     let _ = self.tx.send(ServerMessage::Notice {
                         level: "warn".to_string(),
@@ -466,23 +599,48 @@ impl PtySession {
                     return Err("Command denied by native Windows approval dialog.".to_string());
                 }
 
-                self.audit
-                    .log(&session_id, &source, &cwd, &trimmed, &decision, "approved");
+                self.audit.log(
+                    &owner,
+                    &session_id,
+                    &source,
+                    &cwd,
+                    &trimmed,
+                    &decision,
+                    "approved",
+                );
             }
             RiskLevel::Safe => {
-                self.audit
-                    .log(&session_id, &source, &cwd, &trimmed, &decision, "allowed");
+                self.audit.log(
+                    &owner,
+                    &session_id,
+                    &source,
+                    &cwd,
+                    &trimmed,
+                    &decision,
+                    "allowed",
+                );
             }
         }
 
-        {
+        let started_at = Utc::now().to_rfc3339();
+        let run_id = {
             let mut guard = lock_recover(&self.inner, "session.run_command.mark_running");
             guard.last_command = Some(trimmed.clone());
             guard.state = CommandState::Running;
             guard.running_since = Some(Instant::now());
             guard.clean_recent.clear();
+            let id = guard.record_history_entry(
+                trimmed.clone(),
+                source,
+                started_at,
+                None,
+                CommandRunStatus::Running,
+                None,
+            );
+            guard.active_run_id = Some(id);
             guard.bump_version();
-        }
+            id
+        };
 
         // Send command terminated with CR for Windows ConPTY shells outside SessionInner lock.
         let payload = format!("{trimmed}\r");
@@ -499,12 +657,19 @@ impl PtySession {
         .and_then(|res| res);
 
         if let Err(err) = write_result {
-            let mut guard = lock_recover(&self.inner, "session.run_command.write_err");
-            if guard.state == CommandState::Running {
-                guard.state = CommandState::Idle;
-                guard.running_since = None;
+            let snap = {
+                let mut guard = lock_recover(&self.inner, "session.run_command.write_err");
+                if guard.state == CommandState::Running {
+                    guard.state = CommandState::Idle;
+                    guard.running_since = None;
+                }
+                if guard.active_run_id == Some(run_id) {
+                    guard.finish_active_run(None);
+                }
                 guard.bump_version();
-            }
+                guard.snapshot()
+            };
+            let _ = self.tx.send(ServerMessage::Snapshot { snapshot: snap });
             return Err(err);
         }
 
@@ -521,6 +686,7 @@ impl PtySession {
             let _ = child.kill();
         }
         let mut guard = lock_recover(&self.inner, "session.kill.state");
+        guard.finish_active_run(None);
         guard.state = CommandState::Exited;
         guard.bump_version();
     }
@@ -545,14 +711,29 @@ impl SessionManager {
         }
     }
 
+    #[cfg(test)]
     pub fn list(&self) -> Vec<SessionSnapshot> {
+        self.list_by_owner(None)
+    }
+
+    pub fn list_by_owner(&self, owner: Option<&str>) -> Vec<SessionSnapshot> {
+        let owner_filter = owner.map(str::trim).filter(|s| !s.is_empty());
         let sessions: Vec<Arc<PtySession>> = {
             let guard = lock_recover(&self.sessions, "session_manager.list");
             guard.values().cloned().collect()
         };
-        let mut items: Vec<SessionSnapshot> = sessions.iter().map(|s| s.snapshot()).collect();
+        let mut items: Vec<SessionSnapshot> = sessions
+            .iter()
+            .map(|s| s.snapshot())
+            .filter(|snap| owner_filter.is_none_or(|o| snap.owner == o))
+            .collect();
         items.sort_by(|a, b| a.id.cmp(&b.id));
         items
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&self, id: String, session: Arc<PtySession>) {
+        lock_recover(&self.sessions, "session_manager.insert_for_test").insert(id, session);
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<PtySession>> {
@@ -576,11 +757,13 @@ impl SessionManager {
         shell: ShellKind,
         title: Option<String>,
         cwd: Option<String>,
+        owner: Option<String>,
         cols: u16,
         rows: u16,
     ) -> Result<Arc<PtySession>, String> {
         let cols = cols.clamp(40, 300);
         let rows = rows.clamp(10, 120);
+        let owner = normalize_owner(owner.as_deref());
         let cwd_path = cwd
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
@@ -614,15 +797,14 @@ impl SessionManager {
             .map_err(|e| format!("take pty writer failed: {e}"))?;
 
         let id = Uuid::new_v4().simple().to_string()[..8].to_string();
-        let title = title.unwrap_or_else(|| match shell {
-            ShellKind::GitBash => format!("Git Bash ({id})"),
-            ShellKind::Pwsh => format!("PowerShell 7 ({id})"),
-            ShellKind::Cmd => format!("CMD ({id})"),
-        });
+        let title = title
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_session_title(shell, &id, &owner));
 
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let inner = Arc::new(Mutex::new(SessionInner {
             id: id.clone(),
+            owner,
             title,
             shell,
             state: CommandState::Idle,
@@ -637,6 +819,9 @@ impl SessionManager {
             parser: vt100::Parser::new(rows, cols, PARSER_SCROLLBACK),
             raw_replay: VecDeque::with_capacity(8192),
             clean_recent: VecDeque::with_capacity(8192),
+            command_history: VecDeque::new(),
+            next_run_id: 1,
+            active_run_id: None,
         }));
 
         spawn_pty_reader(reader, Arc::clone(&inner), tx.clone());
@@ -728,6 +913,7 @@ fn spawn_pty_reader(
                                 }
                                 OscEvent::CommandFinished(code) => {
                                     guard.last_exit_code = code;
+                                    guard.finish_active_run(code);
                                     if guard.state != CommandState::AwaitingApproval {
                                         guard.state = CommandState::Idle;
                                         guard.running_since = None;
@@ -795,6 +981,7 @@ fn spawn_pty_reader(
                     let snap = {
                         let mut guard = lock_recover(&inner, "pty_reader.eof");
                         push_clean_recent(&mut guard.clean_recent, &trailing_clean);
+                        guard.finish_active_run(None);
                         guard.state = CommandState::Exited;
                         guard.bump_version();
                         guard.snapshot()
@@ -908,7 +1095,7 @@ export PS1='\[\033[32m\]\u@\h \[\033[33m\]\w\[\033[0m\]\n$ '
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use portable_pty::{Child, ChildKiller, ExitStatus};
     use std::io::Cursor;
@@ -975,17 +1162,21 @@ mod tests {
         }
     }
 
-    fn build_mock_session(
+    pub(crate) fn build_mock_session_with_owner(
         id: &str,
+        owner: Option<&str>,
+        shell: ShellKind,
         audit: AuditLogger,
     ) -> (Arc<PtySession>, Arc<Mutex<Vec<u8>>>, Arc<AtomicBool>) {
+        let owner = normalize_owner(owner);
         let written = Arc::new(Mutex::new(Vec::new()));
         let killed = Arc::new(AtomicBool::new(false));
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let inner = Arc::new(Mutex::new(SessionInner {
             id: id.to_string(),
-            title: format!("Test ({id})"),
-            shell: ShellKind::GitBash,
+            title: default_session_title(shell, id, &owner),
+            owner,
+            shell,
             state: CommandState::Idle,
             cwd: ".".to_string(),
             last_command: None,
@@ -998,6 +1189,9 @@ mod tests {
             parser: vt100::Parser::new(24, 120, PARSER_SCROLLBACK),
             raw_replay: VecDeque::new(),
             clean_recent: VecDeque::new(),
+            command_history: VecDeque::new(),
+            next_run_id: 1,
+            active_run_id: None,
         }));
 
         let session = Arc::new(PtySession {
@@ -1011,6 +1205,13 @@ mod tests {
             audit,
         });
         (session, written, killed)
+    }
+
+    fn build_mock_session(
+        id: &str,
+        audit: AuditLogger,
+    ) -> (Arc<PtySession>, Arc<Mutex<Vec<u8>>>, Arc<AtomicBool>) {
+        build_mock_session_with_owner(id, None, ShellKind::GitBash, audit)
     }
 
     #[test]
@@ -1770,6 +1971,206 @@ mod tests {
         assert!(snap2.recent_output.contains("second"));
 
         drop(pipe_tx);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn owner_default_title_prefix_and_manager_filter_and_snapshot() {
+        assert_eq!(
+            default_session_title(ShellKind::Pwsh, "1234abcd", DEFAULT_OWNER),
+            "PowerShell 7 (1234abcd)"
+        );
+        assert_eq!(
+            default_session_title(ShellKind::Pwsh, "1234abcd", "codegraph"),
+            "[codegraph] PowerShell 7 (1234abcd)"
+        );
+        assert_eq!(
+            default_session_title(ShellKind::GitBash, "1234abcd", "work"),
+            "[work] Git Bash (1234abcd)"
+        );
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("cwt-owner-filter-{}", Uuid::new_v4().simple()));
+        let audit = AuditLogger::new(tmp_dir.clone(), true);
+        let manager = SessionManager::new(tmp_dir.clone(), tmp_dir.clone(), audit.clone());
+
+        let (sess_default, _, _) =
+            build_mock_session_with_owner("s1", None, ShellKind::GitBash, audit.clone());
+        let (sess_cg, _, _) =
+            build_mock_session_with_owner("s2", Some("codegraph"), ShellKind::Pwsh, audit.clone());
+        let (sess_cg2, _, _) =
+            build_mock_session_with_owner("s3", Some(" codegraph "), ShellKind::Pwsh, audit);
+
+        manager.insert_for_test("s1".to_string(), sess_default);
+        manager.insert_for_test("s2".to_string(), sess_cg);
+        manager.insert_for_test("s3".to_string(), sess_cg2);
+
+        let all = manager.list_by_owner(None);
+        assert_eq!(all.len(), 3);
+
+        let blank_filter = manager.list_by_owner(Some("   "));
+        assert_eq!(blank_filter.len(), 3);
+
+        let only_default = manager.list_by_owner(Some("default"));
+        assert_eq!(only_default.len(), 1);
+        assert_eq!(only_default[0].id, "s1");
+        assert_eq!(only_default[0].owner, "default");
+        assert_eq!(only_default[0].title, "Git Bash (s1)");
+
+        let only_cg = manager.list_by_owner(Some("codegraph"));
+        assert_eq!(only_cg.len(), 2);
+        assert!(only_cg.iter().all(|s| s.owner == "codegraph"));
+        assert_eq!(only_cg[0].title, "[codegraph] PowerShell 7 (s2)");
+        assert_eq!(only_cg[1].title, "[codegraph] PowerShell 7 (s3)");
+
+        assert!(manager.list_by_owner(Some("unknown")).is_empty());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn command_history_caps_at_100_and_tracks_completion_exit_code() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("cwt-history-cap-{}", Uuid::new_v4().simple()));
+        let audit = AuditLogger::new(tmp_dir.clone(), true);
+        let (sess, _, _) =
+            build_mock_session_with_owner("sess-hist", Some("codegraph"), ShellKind::Pwsh, audit);
+
+        for i in 0..105 {
+            sess.run_command(format!("echo cmd-{i}"), "agent_test".to_string())
+                .await
+                .expect("safe command should succeed");
+        }
+
+        let snap = sess.snapshot();
+        assert_eq!(snap.command_history.len(), MAX_COMMAND_HISTORY);
+        assert_eq!(snap.command_history.first().unwrap().command, "echo cmd-5");
+        assert_eq!(snap.command_history.last().unwrap().command, "echo cmd-104");
+        assert_eq!(snap.command_history.last().unwrap().owner, "codegraph");
+        assert_eq!(snap.command_history.last().unwrap().source, "agent_test");
+        assert_eq!(
+            snap.command_history.last().unwrap().status,
+            CommandRunStatus::Running
+        );
+        assert!(snap.command_history.last().unwrap().finished_at.is_none());
+        assert_eq!(snap.command_history.last().unwrap().exit_code, None);
+
+        // Simulate shell emitting OSC 133;D;0 to finish the active run.
+        struct FinishReader(bool);
+        impl Read for FinishReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 {
+                    return Ok(0);
+                }
+                self.0 = true;
+                let data = b"cmd-104\r\n\x1b]133;D;0\x07\x1b]133;A\x07";
+                Cursor::new(data).read(buf)
+            }
+        }
+
+        spawn_pty_reader(
+            Box::new(FinishReader(false)),
+            Arc::clone(&sess.inner),
+            sess.tx.clone(),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if sess.snapshot().state == CommandState::Exited {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let history = sess.command_history();
+        assert_eq!(history.len(), MAX_COMMAND_HISTORY);
+        let last = history.last().unwrap();
+        assert_eq!(last.command, "echo cmd-104");
+        assert_eq!(last.status, CommandRunStatus::Finished);
+        assert!(last.finished_at.is_some());
+        assert_eq!(last.exit_code, Some(0));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn blocked_and_denied_commands_record_history_and_audit_owner_session_id() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("cwt-hist-policy-{}", Uuid::new_v4().simple()));
+        let audit = AuditLogger::new(tmp_dir.clone(), true);
+        let (sess, _, _) =
+            build_mock_session_with_owner("sess-pol", Some("sec-tab"), ShellKind::Pwsh, audit);
+        let mut rx = sess.subscribe();
+
+        let blocked_err = sess
+            .run_command(
+                "cat ~/.ssh/id_ed25519".to_string(),
+                "chrome_agent_ui".to_string(),
+            )
+            .await
+            .expect_err("ssh key exfil must be blocked");
+        assert!(blocked_err.contains("Blocked"));
+
+        let denied_err = sess
+            .run_command(
+                "git push origin main".to_string(),
+                "chrome_agent_ui".to_string(),
+            )
+            .await
+            .expect_err("headless_deny must deny approval-required command");
+        assert!(denied_err.contains("denied"));
+
+        let snap = sess.snapshot();
+        assert_eq!(snap.command_history.len(), 2);
+
+        let h0 = &snap.command_history[0];
+        assert_eq!(h0.command, "cat ~/.ssh/id_ed25519");
+        assert_eq!(h0.owner, "sec-tab");
+        assert_eq!(h0.source, "chrome_agent_ui");
+        assert_eq!(h0.status, CommandRunStatus::Blocked);
+        assert!(h0.finished_at.is_some());
+        assert_eq!(h0.exit_code, None);
+
+        let h1 = &snap.command_history[1];
+        assert_eq!(h1.command, "git push origin main");
+        assert_eq!(h1.owner, "sec-tab");
+        assert_eq!(h1.source, "chrome_agent_ui");
+        assert_eq!(h1.status, CommandRunStatus::Denied);
+        assert!(h1.finished_at.is_some());
+        assert_eq!(h1.exit_code, None);
+
+        // Verify snapshots with blocked/denied history were broadcast to connected WS clients.
+        let mut saw_denied_snapshot = false;
+        while let Ok(msg) = rx.try_recv() {
+            if let ServerMessage::Snapshot { snapshot } = msg {
+                if snapshot
+                    .command_history
+                    .iter()
+                    .any(|e| e.status == CommandRunStatus::Denied)
+                {
+                    saw_denied_snapshot = true;
+                }
+            }
+        }
+        assert!(
+            saw_denied_snapshot,
+            "WS subscribers should receive updated snapshot containing blocked/denied history"
+        );
+
+        // Verify audit.jsonl recorded owner + session_id for both outcomes.
+        let audit_text = fs::read_to_string(tmp_dir.join("audit.jsonl")).expect("audit.jsonl");
+        let lines: Vec<serde_json::Value> = audit_text
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid audit json"))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["owner"], "sec-tab");
+        assert_eq!(lines[0]["session_id"], "sess-pol");
+        assert_eq!(lines[0]["outcome"], "blocked");
+        assert_eq!(lines[1]["owner"], "sec-tab");
+        assert_eq!(lines[1]["session_id"], "sess-pol");
+        assert_eq!(lines[1]["outcome"], "denied");
+
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -24,12 +24,19 @@ pub struct TokenQuery {
     token: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+pub struct ListSessionsQuery {
+    token: Option<String>,
+    owner: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub struct CreateSessionReq {
     #[serde(default)]
     pub shell: ShellKind,
     pub title: Option<String>,
     pub cwd: Option<String>,
+    pub owner: Option<String>,
     #[serde(default = "default_cols")]
     pub cols: u16,
     #[serde(default = "default_rows")]
@@ -79,6 +86,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/health", get(health))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/:id", get(get_session).delete(delete_session))
+        .route("/api/sessions/:id/history", get(get_session_history))
         .route("/api/sessions/:id/run", post(run_command))
         .route("/api/sessions/:id/interrupt", post(interrupt_session))
         .route("/api/sessions/:id/resize", post(resize_session))
@@ -159,12 +167,12 @@ fn serve_static_file(path: &PathBuf, content_type: &'static str) -> Response {
 async fn list_sessions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<ListSessionsQuery>,
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
-    Json(state.sessions.list()).into_response()
+    Json(state.sessions.list_by_owner(q.owner.as_deref())).into_response()
 }
 
 async fn create_session(
@@ -178,7 +186,7 @@ async fn create_session(
     }
     match state
         .sessions
-        .create(req.shell, req.title, req.cwd, req.cols, req.rows)
+        .create(req.shell, req.title, req.cwd, req.owner, req.cols, req.rows)
     {
         Ok(sess) => (StatusCode::CREATED, Json(sess.snapshot())).into_response(),
         Err(e) => (
@@ -200,6 +208,27 @@ async fn get_session(
     }
     match state.sessions.get(&id) {
         Some(sess) => Json(sess.snapshot()).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(ApiError {
+                error: "Session not found.".to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_session_history(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    match state.sessions.get(&id) {
+        Some(sess) => Json(sess.command_history()).into_response(),
         None => (
             StatusCode::NOT_FOUND,
             Json(ApiError {
@@ -531,6 +560,7 @@ mod tests {
     ) -> SessionSnapshot {
         SessionSnapshot {
             id: "sess-1".to_string(),
+            owner: term_core::DEFAULT_OWNER.to_string(),
             title: "Test".to_string(),
             shell: ShellKind::GitBash,
             state,
@@ -544,6 +574,7 @@ mod tests {
             version,
             screen_text: text.to_string(),
             recent_output: text.to_string(),
+            command_history: Vec::new(),
         }
     }
 
@@ -598,5 +629,155 @@ mod tests {
             )),
             "CommandFinished snapshot must still be delivered after Lagged recovery"
         );
+    }
+
+    fn build_test_state() -> (Arc<AppState>, PathBuf, crate::approval::AuditLogger) {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("cwt-routes-test-{}", uuid::Uuid::new_v4().simple()));
+        let audit = crate::approval::AuditLogger::new(tmp_dir.clone(), true);
+        let sessions = SessionManager::new(tmp_dir.clone(), tmp_dir.clone(), audit.clone());
+        let state = Arc::new(AppState {
+            auth: AuthConfig {
+                token: "test-token".to_string(),
+                port: 17890,
+            },
+            sessions,
+            web_dir: tmp_dir.clone(),
+        });
+        (state, tmp_dir, audit)
+    }
+
+    #[tokio::test]
+    async fn api_list_sessions_filters_by_owner_or_returns_all_when_omitted() {
+        let (state, tmp_dir, audit) = build_test_state();
+        let (s1, _, _) = crate::pty_session::tests::build_mock_session_with_owner(
+            "s-def",
+            None,
+            ShellKind::GitBash,
+            audit.clone(),
+        );
+        let (s2, _, _) = crate::pty_session::tests::build_mock_session_with_owner(
+            "s-cg",
+            Some("codegraph"),
+            ShellKind::Pwsh,
+            audit,
+        );
+        state.sessions.insert_for_test("s-def".to_string(), s1);
+        state.sessions.insert_for_test("s-cg".to_string(), s2);
+
+        // No owner query => returns all sessions.
+        let resp_all = list_sessions(
+            State(Arc::clone(&state)),
+            HeaderMap::new(),
+            Query(ListSessionsQuery {
+                token: Some("test-token".to_string()),
+                owner: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp_all.status(), StatusCode::OK);
+        let body_all = axum::body::to_bytes(resp_all.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let all: Vec<SessionSnapshot> = serde_json::from_slice(&body_all).unwrap();
+        assert_eq!(all.len(), 2);
+
+        // ?owner=codegraph => returns only codegraph session with owner exposed.
+        let resp_cg = list_sessions(
+            State(Arc::clone(&state)),
+            HeaderMap::new(),
+            Query(ListSessionsQuery {
+                token: Some("test-token".to_string()),
+                owner: Some("codegraph".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(resp_cg.status(), StatusCode::OK);
+        let body_cg = axum::body::to_bytes(resp_cg.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let cg: Vec<SessionSnapshot> = serde_json::from_slice(&body_cg).unwrap();
+        assert_eq!(cg.len(), 1);
+        assert_eq!(cg[0].id, "s-cg");
+        assert_eq!(cg[0].owner, "codegraph");
+        assert_eq!(cg[0].title, "[codegraph] PowerShell 7 (s-cg)");
+
+        // ?owner=default => returns only default session.
+        let resp_def = list_sessions(
+            State(Arc::clone(&state)),
+            HeaderMap::new(),
+            Query(ListSessionsQuery {
+                token: Some("test-token".to_string()),
+                owner: Some("default".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(resp_def.status(), StatusCode::OK);
+        let body_def = axum::body::to_bytes(resp_def.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let def: Vec<SessionSnapshot> = serde_json::from_slice(&body_def).unwrap();
+        assert_eq!(def.len(), 1);
+        assert_eq!(def[0].id, "s-def");
+        assert_eq!(def[0].owner, "default");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn api_get_session_history_returns_entries_and_404_for_missing_session() {
+        let (state, tmp_dir, audit) = build_test_state();
+        let (sess, _, _) = crate::pty_session::tests::build_mock_session_with_owner(
+            "s-hist",
+            Some("codegraph"),
+            ShellKind::Pwsh,
+            audit,
+        );
+        state
+            .sessions
+            .insert_for_test("s-hist".to_string(), Arc::clone(&sess));
+
+        sess.run_command("echo hello".to_string(), "chrome_agent_ui".to_string())
+            .await
+            .unwrap();
+        let _ = sess
+            .run_command(
+                "cat ~/.ssh/id_rsa".to_string(),
+                "chrome_agent_ui".to_string(),
+            )
+            .await;
+
+        let resp = get_session_history(
+            State(Arc::clone(&state)),
+            Path("s-hist".to_string()),
+            HeaderMap::new(),
+            Query(TokenQuery {
+                token: Some("test-token".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let entries: Vec<term_core::CommandHistoryEntry> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].command, "echo hello");
+        assert_eq!(entries[0].status, term_core::CommandRunStatus::Running);
+        assert_eq!(entries[1].command, "cat ~/.ssh/id_rsa");
+        assert_eq!(entries[1].status, term_core::CommandRunStatus::Blocked);
+
+        let resp_missing = get_session_history(
+            State(state),
+            Path("does-not-exist".to_string()),
+            HeaderMap::new(),
+            Query(TokenQuery {
+                token: Some("test-token".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(resp_missing.status(), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

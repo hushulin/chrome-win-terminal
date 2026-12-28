@@ -2,6 +2,7 @@ param(
     [int]$Port = 17890,
     [string]$Shell = "git_bash",
     [string]$Cwd = (Get-Location).Path,
+    [string]$Instance = "",
     [switch]$NoBrowser,
     [switch]$Release,
     [string]$Repo = "hushulin/chrome-win-terminal",
@@ -10,6 +11,40 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$TokenFile = Join-Path $env:USERPROFILE ".chrome-win-terminal\token"
+$TrimmedInstance = if ($null -ne $Instance) { $Instance.Trim() } else { "" }
+$InstanceQuery = if ([string]::IsNullOrWhiteSpace($TrimmedInstance)) {
+    ""
+} else {
+    "?instance=$([System.Uri]::EscapeDataString($TrimmedInstance))"
+}
+
+function Open-BrowserUrl {
+    param([string]$TargetUrl)
+
+    $ChromeCandidates = @(
+        "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+        "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+        "$env:LocalAppData\Google\Chrome\Application\chrome.exe"
+    )
+    $Chrome = $ChromeCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($Chrome) {
+        Start-Process -FilePath $Chrome -ArgumentList @($TargetUrl)
+    } else {
+        Start-Process $TargetUrl
+    }
+}
+
+function Test-DaemonHealthy {
+    param([int]$TargetPort)
+
+    try {
+        $Resp = Invoke-RestMethod -Uri "http://127.0.0.1:$TargetPort/api/health" -TimeoutSec 2
+        return [bool]($Resp -and $Resp.ok)
+    } catch {
+        return $false
+    }
+}
 
 function Resolve-LatestReleaseBinary {
     param(
@@ -151,6 +186,29 @@ function Resolve-LatestReleaseBinary {
     return $TargetExe
 }
 
+if (Test-DaemonHealthy -TargetPort $Port) {
+    if (-not (Test-Path $TokenFile)) {
+        Write-Error "Daemon is running on http://127.0.0.1:$Port, but token file was not found: $TokenFile"
+        exit 1
+    }
+    $Token = (Get-Content -Raw $TokenFile).Trim()
+    if ([string]::IsNullOrWhiteSpace($Token)) {
+        Write-Error "Daemon is running on http://127.0.0.1:$Port, but token file is empty: $TokenFile"
+        exit 1
+    }
+
+    $DisplayUrl = "http://127.0.0.1:$Port/$InstanceQuery"
+    $Url = "http://127.0.0.1:$Port/$InstanceQuery#token=$Token"
+
+    Write-Host "[chrome-win-terminal] Daemon already running on http://127.0.0.1:$Port; opening tab without restarting." -ForegroundColor Green
+    Write-Host "[chrome-win-terminal] Target: $DisplayUrl" -ForegroundColor Cyan
+
+    if (-not $NoBrowser) {
+        Open-BrowserUrl -TargetUrl $Url
+    }
+    return
+}
+
 if ($LocalBuild) {
     $ProfileDir = if ($Release) { "release" } else { "debug" }
     $BinPath = if ($Release) {
@@ -187,7 +245,6 @@ if ($LocalBuild) {
 }
 
 $WebDir = Join-Path $RepoRoot "web"
-$TokenFile = Join-Path $env:USERPROFILE ".chrome-win-terminal\token"
 
 Write-Host "[chrome-win-terminal] Starting Rust ConPTY daemon on http://127.0.0.1:$Port ..." -ForegroundColor Green
 $Proc = Start-Process -FilePath $BinPath `
@@ -198,13 +255,10 @@ $Proc = Start-Process -FilePath $BinPath `
 $Ready = $false
 for ($i = 0; $i -lt 40; $i++) {
     Start-Sleep -Milliseconds 250
-    try {
-        $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/health" -TimeoutSec 2
-        if ($resp.ok) {
-            $Ready = $true
-            break
-        }
-    } catch {}
+    if (Test-DaemonHealthy -TargetPort $Port) {
+        $Ready = $true
+        break
+    }
 }
 
 if (-not $Ready) {
@@ -213,7 +267,7 @@ if (-not $Ready) {
 }
 
 $Token = (Get-Content -Raw $TokenFile).Trim()
-$Url = "http://127.0.0.1:$Port/#token=$Token"
+$Url = "http://127.0.0.1:$Port/$InstanceQuery#token=$Token"
 
 Write-Host ""
 Write-Host "Ready! Open in Chrome:" -ForegroundColor Yellow
@@ -222,15 +276,5 @@ Write-Host "Daemon PID: $($Proc.Id)"
 Write-Host ""
 
 if (-not $NoBrowser) {
-    $ChromeCandidates = @(
-        "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
-        "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
-        "$env:LocalAppData\Google\Chrome\Application\chrome.exe"
-    )
-    $Chrome = $ChromeCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if ($Chrome) {
-        Start-Process -FilePath $Chrome -ArgumentList @($Url)
-    } else {
-        Start-Process $Url
-    }
+    Open-BrowserUrl -TargetUrl $Url
 }

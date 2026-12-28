@@ -134,9 +134,9 @@ async fn main() {
     let sessions = SessionManager::new(dir.clone(), args.default_cwd.clone(), audit);
 
     // Bootstrap one persistent initial session so the Chrome UI opens directly into a live shell.
-    if let Err(e) = sessions.create(args.default_shell, None, None, 120, 32) {
+    if let Err(e) = sessions.create(args.default_shell, None, None, None, 120, 32) {
         eprintln!("Primary shell failed ({e}); falling back to PowerShell.");
-        let _ = sessions.create(ShellKind::Pwsh, None, None, 120, 32);
+        let _ = sessions.create(ShellKind::Pwsh, None, None, None, 120, 32);
     }
 
     let state = Arc::new(AppState {
