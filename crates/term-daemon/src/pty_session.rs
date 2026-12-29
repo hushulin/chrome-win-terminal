@@ -166,7 +166,7 @@ fn command_payload(shell: ShellKind, command: &str) -> String {
     let encoded = base64_encode(command.as_bytes());
     match shell {
         ShellKind::Pwsh => format!(
-            ". ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))))\r"
+            "try {{ . ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))) }} catch {{ $global:LASTEXITCODE=1; Write-Error -Message $_.Exception.Message -ErrorAction Continue }}\r"
         ),
         ShellKind::GitBash => {
             format!("eval \"$(printf %s '{encoded}' | base64 -d)\"\r")
@@ -2281,7 +2281,7 @@ pub(crate) mod tests {
         let cmd = "$x=41\n$x+1";
         assert_eq!(
             command_payload(ShellKind::Pwsh, cmd),
-            ". ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('JHg9NDEKJHgrMQ=='))))\r"
+            "try { . ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('JHg9NDEKJHgrMQ==')))) } catch { $global:LASTEXITCODE=1; Write-Error -Message $_.Exception.Message -ErrorAction Continue }\r"
         );
         assert_eq!(
             command_payload(ShellKind::GitBash, cmd),
