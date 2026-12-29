@@ -91,6 +91,7 @@ impl AuditLogger {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn format_approval_dialog_body(
     owner: &str,
     session_id: &str,

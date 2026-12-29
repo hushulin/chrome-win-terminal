@@ -550,6 +550,9 @@ mod tests {
             version,
             screen_text: text.to_string(),
             recent_output: text.to_string(),
+            recent_output_truncated: false,
+            recent_output_total_bytes: text.len() as u64,
+            recent_output_shown_bytes: text.len() as u64,
             command_history: Vec::new(),
         }
     }

@@ -61,7 +61,6 @@ const RULES: &[Rule] = &[
             "remove-item -force -recurse",
             "del /s /q",
             "rmdir /s",
-            "format ",
             "diskpart",
             "cipher /w",
         ],
@@ -122,6 +121,16 @@ pub fn evaluate_command(command: &str) -> PolicyDecision {
         };
     }
 
+    // `format` needs command-position matching: a bare substring needle also
+    // matches read-only PowerShell such as `Get-Date -Format yyyy-MM-dd`.
+    if is_destructive_format_command(&normalized) {
+        return PolicyDecision {
+            level: RiskLevel::NeedsApproval,
+            reason: "Destructive filesystem or disk operation.".to_string(),
+            matched_rule: Some("destructive_fs".to_string()),
+        };
+    }
+
     for rule in RULES {
         for needle in rule.needles {
             if normalized.contains(needle) {
@@ -139,6 +148,51 @@ pub fn evaluate_command(command: &str) -> PolicyDecision {
         reason: "No high-risk pattern matched.".to_string(),
         matched_rule: None,
     }
+}
+
+/// Match a real disk-format invocation (`format D:`, `cmd /c format.com E: /q`)
+/// without flagging parameters/cmdlets such as `-Format`, `Format-Table`, or a
+/// quoted string that merely mentions formatting a drive.
+fn is_destructive_format_command(normalized: &str) -> bool {
+    for segment in normalized.split([';', '&', '|']) {
+        let mut tokens = segment.split_whitespace().peekable();
+        let Some(mut command) = tokens.next() else {
+            continue;
+        };
+        // Unwrap common command launchers so `cmd /c format d:` still gates.
+        if matches!(
+            command,
+            "cmd" | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe"
+        ) {
+            for token in tokens.by_ref() {
+                if matches!(token, "/c" | "-command" | "-c") {
+                    break;
+                }
+            }
+            let Some(next) = tokens.next() else {
+                continue;
+            };
+            command = next;
+        }
+        let command_name = command
+            .trim_matches(|c| c == '"' || c == '\'')
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(command);
+        if !matches!(command_name, "format" | "format.com") {
+            continue;
+        }
+        if tokens.any(is_drive_token) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_drive_token(token: &str) -> bool {
+    let token = token.trim_matches(|c| c == '"' || c == '\'' || c == ',');
+    let bytes = token.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 /// Lowercase, collapse whitespace, and canonicalize pipe spacing so variants
@@ -210,6 +264,38 @@ mod tests {
                 RiskLevel::NeedsApproval,
                 "pipe variant must not bypass approval: {cmd}"
             );
+        }
+    }
+
+    #[test]
+    fn format_parameter_and_cmdlets_do_not_require_approval() {
+        for cmd in [
+            "Get-Date -Format yyyy-MM-dd",
+            "Get-ChildItem | Format-Table -AutoSize",
+            "Get-Process | Format-List Name,Id",
+            "git log --pretty=format:%h",
+            "Write-Output 'format d:'",
+        ] {
+            assert_eq!(
+                evaluate_command(cmd).level,
+                RiskLevel::Safe,
+                "read-only format usage must not require approval: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_disk_format_still_requires_approval() {
+        for cmd in [
+            "format D:",
+            "FORMAT e: /q",
+            "cmd /c format.com F: /fs:ntfs",
+            "echo ready; format G:",
+            "echo ready | format H:",
+        ] {
+            let d = evaluate_command(cmd);
+            assert_eq!(d.level, RiskLevel::NeedsApproval, "must gate: {cmd}");
+            assert_eq!(d.matched_rule.as_deref(), Some("destructive_fs"));
         }
     }
 

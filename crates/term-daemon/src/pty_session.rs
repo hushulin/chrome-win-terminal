@@ -47,9 +47,9 @@ fn push_raw_replay(buf: &mut VecDeque<u8>, chunk: &[u8]) {
     buf.extend(chunk);
 }
 
-fn push_clean_recent(buf: &mut VecDeque<u8>, clean_chunk: &str) {
+fn push_clean_recent(buf: &mut VecDeque<u8>, clean_chunk: &str) -> bool {
     if clean_chunk.is_empty() {
-        return;
+        return false;
     }
     let bytes = clean_chunk.as_bytes();
     if bytes.len() >= MAX_CLEAN_OUTPUT_CHARS {
@@ -59,10 +59,11 @@ fn push_clean_recent(buf: &mut VecDeque<u8>, clean_chunk: &str) {
         }
         buf.clear();
         buf.extend(&bytes[start..]);
-        return;
+        return true;
     }
     let total = buf.len() + bytes.len();
-    if total > MAX_CLEAN_OUTPUT_CHARS {
+    let truncated = total > MAX_CLEAN_OUTPUT_CHARS;
+    if truncated {
         buf.drain(..(total - MAX_CLEAN_OUTPUT_CHARS));
         // Advance past any UTF-8 continuation bytes so buf always starts on a char boundary.
         while buf
@@ -73,6 +74,7 @@ fn push_clean_recent(buf: &mut VecDeque<u8>, clean_chunk: &str) {
         }
     }
     buf.extend(bytes);
+    truncated
 }
 
 fn deque_to_lossy_string(buf: &VecDeque<u8>) -> String {
@@ -129,6 +131,21 @@ fn drain_pending_output_utf8(pending: &mut Vec<u8>) -> String {
         pending.drain(..consumed);
     }
     out
+}
+
+fn command_payload(shell: ShellKind, command: &str) -> String {
+    match shell {
+        ShellKind::Pwsh | ShellKind::GitBash => {
+            // A literal paste terminator inside the command would end the
+            // paste early; strip only that control sequence, never user text.
+            let safe = command.replace("\x1b[201~", "");
+            format!("\x1b[200~{safe}\x1b[201~\r")
+        }
+        ShellKind::Cmd => {
+            let normalized = command.replace("\r\n", "\r").replace('\n', "\r");
+            format!("{normalized}\r")
+        }
+    }
 }
 
 fn lock_recover<'a, T>(mutex: &'a Mutex<T>, label: &'static str) -> MutexGuard<'a, T> {
@@ -214,6 +231,8 @@ struct SessionInner {
     parser: vt100::Parser,
     raw_replay: VecDeque<u8>,
     clean_recent: VecDeque<u8>,
+    clean_recent_total_bytes: u64,
+    clean_recent_truncated: bool,
     command_history: VecDeque<CommandHistoryEntry>,
     next_run_id: u64,
     active_run_id: Option<u64>,
@@ -232,6 +251,8 @@ struct SnapshotFingerprint {
     screen_hash: u64,
     recent_len: usize,
     recent_hash: u64,
+    recent_truncated: bool,
+    recent_total_bytes: u64,
     history_len: usize,
     history_hash: u64,
 }
@@ -296,7 +317,11 @@ impl SessionInner {
             .rev()
             .find(|e| e.id == run_id)
         {
-            entry.status = CommandRunStatus::Finished;
+            entry.status = if exit_code == Some(0) {
+                CommandRunStatus::Finished
+            } else {
+                CommandRunStatus::Failed
+            };
             entry.finished_at = Some(Utc::now().to_rfc3339());
             entry.exit_code = exit_code;
             return true;
@@ -317,6 +342,8 @@ impl SessionInner {
             screen_hash: hash_str(&snap.screen_text),
             recent_len: snap.recent_output.len(),
             recent_hash: hash_str(&snap.recent_output),
+            recent_truncated: snap.recent_output_truncated,
+            recent_total_bytes: snap.recent_output_total_bytes,
             history_len: snap.command_history.len(),
             history_hash: hash_history(&snap.command_history),
         }
@@ -366,6 +393,9 @@ impl SessionInner {
             version: self.version,
             screen_text,
             recent_output: deque_to_lossy_string(&self.clean_recent),
+            recent_output_truncated: self.clean_recent_truncated,
+            recent_output_total_bytes: self.clean_recent_total_bytes,
+            recent_output_shown_bytes: self.clean_recent.len() as u64,
             command_history: self.command_history.iter().cloned().collect(),
         }
     }
@@ -408,6 +438,21 @@ impl PtySession {
         let _ = self.tx.send(ServerMessage::Snapshot { snapshot: snap });
     }
 
+    fn send_notice(&self, level: &str, kind: &str, message: String, command_id: Option<u64>) {
+        let (session_id, owner) = {
+            let guard = lock_recover(&self.inner, "session.notice.identity");
+            (guard.id.clone(), guard.owner.clone())
+        };
+        let _ = self.tx.send(ServerMessage::Notice {
+            level: level.to_string(),
+            message,
+            session_id,
+            owner,
+            kind: kind.to_string(),
+            command_id,
+        });
+    }
+
     pub fn replay_bytes(&self) -> String {
         let guard = lock_recover(&self.inner, "session.replay_bytes");
         deque_to_lossy_string(&guard.raw_replay)
@@ -432,10 +477,12 @@ impl PtySession {
     /// Send Ctrl+C (0x03) to interrupt the foreground command.
     pub fn interrupt(&self) -> Result<(), String> {
         self.write_raw("\x03")?;
-        let _ = self.tx.send(ServerMessage::Notice {
-            level: "info".to_string(),
-            message: "Sent Ctrl+C (SIGINT) to active process.".to_string(),
-        });
+        self.send_notice(
+            "info",
+            "info",
+            "Sent Ctrl+C (SIGINT) to active process.".to_string(),
+            None,
+        );
         Ok(())
     }
 
@@ -488,7 +535,7 @@ impl PtySession {
             return Err("Command is empty.".to_string());
         }
 
-        let (session_id, owner, title, cwd, locked, exited) = {
+        let (session_id, owner, title, cwd, locked, exited, shell) = {
             let guard = lock_recover(&self.inner, "session.run_command.preflight");
             (
                 guard.id.clone(),
@@ -497,6 +544,7 @@ impl PtySession {
                 guard.cwd.clone(),
                 guard.agent_input_locked,
                 guard.state == CommandState::Exited,
+                guard.shell,
             )
         };
 
@@ -533,12 +581,10 @@ impl PtySession {
                     guard.bump_version();
                     guard.snapshot()
                 };
-                let msg = format!("Blocked by security policy: {}", decision.reason);
+                let rule = decision.matched_rule.as_deref().unwrap_or("policy");
+                let msg = format!("Blocked by security policy [{rule}]: {}", decision.reason);
                 let _ = self.tx.send(ServerMessage::Snapshot { snapshot: snap });
-                let _ = self.tx.send(ServerMessage::Notice {
-                    level: "error".to_string(),
-                    message: msg.clone(),
-                });
+                self.send_notice("error", "blocked", msg.clone(), None);
                 return Err(msg);
             }
             RiskLevel::NeedsApproval => {
@@ -549,10 +595,16 @@ impl PtySession {
                     let snap = guard.snapshot();
                     let _ = self.tx.send(ServerMessage::Snapshot { snapshot: snap });
                 }
-                let _ = self.tx.send(ServerMessage::Notice {
-                    level: "warn".to_string(),
-                    message: format!("Waiting for native Windows approval: {}", decision.reason),
-                });
+                let rule = decision.matched_rule.as_deref().unwrap_or("policy");
+                self.send_notice(
+                    "warn",
+                    "approval",
+                    format!(
+                        "Waiting for native Windows approval [{rule}]: {}",
+                        decision.reason
+                    ),
+                    None,
+                );
 
                 let approved = self
                     .audit
@@ -592,10 +644,12 @@ impl PtySession {
                         "denied",
                     );
                     let _ = self.tx.send(ServerMessage::Snapshot { snapshot: snap });
-                    let _ = self.tx.send(ServerMessage::Notice {
-                        level: "warn".to_string(),
-                        message: "High-risk command denied in native approval dialog.".to_string(),
-                    });
+                    self.send_notice(
+                        "warn",
+                        "denied",
+                        "High-risk command denied in native approval dialog.".to_string(),
+                        None,
+                    );
                     return Err("Command denied by native Windows approval dialog.".to_string());
                 }
 
@@ -626,9 +680,12 @@ impl PtySession {
         let run_id = {
             let mut guard = lock_recover(&self.inner, "session.run_command.mark_running");
             guard.last_command = Some(trimmed.clone());
+            guard.last_exit_code = None;
             guard.state = CommandState::Running;
             guard.running_since = Some(Instant::now());
             guard.clean_recent.clear();
+            guard.clean_recent_total_bytes = 0;
+            guard.clean_recent_truncated = false;
             let id = guard.record_history_entry(
                 trimmed.clone(),
                 source,
@@ -642,8 +699,10 @@ impl PtySession {
             id
         };
 
-        // Send command terminated with CR for Windows ConPTY shells outside SessionInner lock.
-        let payload = format!("{trimmed}\r");
+        // Bracketed paste (Pwsh/Git Bash) preserves internal newlines and the
+        // first character; a bare LF is not Enter in PSReadLine and used to
+        // collapse multi-line scripts. Write outside SessionInner lock.
+        let payload = command_payload(shell, &trimmed);
         let writer = Arc::clone(&self.writer);
         let write_result = tokio::task::spawn_blocking(move || {
             let mut guard = lock_recover(&writer, "session.run_command.write");
@@ -819,6 +878,8 @@ impl SessionManager {
             parser: vt100::Parser::new(rows, cols, PARSER_SCROLLBACK),
             raw_replay: VecDeque::with_capacity(8192),
             clean_recent: VecDeque::with_capacity(8192),
+            clean_recent_total_bytes: 0,
+            clean_recent_truncated: false,
             command_history: VecDeque::new(),
             next_run_id: 1,
             active_run_id: None,
@@ -894,7 +955,12 @@ fn spawn_pty_reader(
                         let (rows, cols) = (guard.rows, guard.cols);
                         safe_parser_process(&mut guard.parser, rows, cols, chunk);
                         push_raw_replay(&mut guard.raw_replay, chunk);
-                        push_clean_recent(&mut guard.clean_recent, &clean_chunk);
+                        guard.clean_recent_total_bytes = guard
+                            .clean_recent_total_bytes
+                            .saturating_add(clean_chunk.len() as u64);
+                        if push_clean_recent(&mut guard.clean_recent, &clean_chunk) {
+                            guard.clean_recent_truncated = true;
+                        }
 
                         for ev in events {
                             match ev {
@@ -980,7 +1046,12 @@ fn spawn_pty_reader(
                     }
                     let snap = {
                         let mut guard = lock_recover(&inner, "pty_reader.eof");
-                        push_clean_recent(&mut guard.clean_recent, &trailing_clean);
+                        guard.clean_recent_total_bytes = guard
+                            .clean_recent_total_bytes
+                            .saturating_add(trailing_clean.len() as u64);
+                        if push_clean_recent(&mut guard.clean_recent, &trailing_clean) {
+                            guard.clean_recent_truncated = true;
+                        }
                         guard.finish_active_run(None);
                         guard.state = CommandState::Exited;
                         guard.bump_version();
@@ -1189,6 +1260,8 @@ pub(crate) mod tests {
             parser: vt100::Parser::new(24, 120, PARSER_SCROLLBACK),
             raw_replay: VecDeque::new(),
             clean_recent: VecDeque::new(),
+            clean_recent_total_bytes: 0,
+            clean_recent_truncated: false,
             command_history: VecDeque::new(),
             next_run_id: 1,
             active_run_id: None,
@@ -1323,7 +1396,7 @@ pub(crate) mod tests {
         assert_eq!(run_snap.state, CommandState::Running);
         assert_eq!(
             String::from_utf8_lossy(&written_a.lock().unwrap()),
-            "echo ok\recho hi\r"
+            "echo ok\r\x1b[200~echo hi\x1b[201~\r"
         );
 
         // Manager listing and sibling session remain healthy.
@@ -2171,6 +2244,135 @@ pub(crate) mod tests {
         assert_eq!(lines[1]["session_id"], "sess-pol");
         assert_eq!(lines[1]["outcome"], "denied");
 
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+    #[test]
+    fn command_payload_preserves_multiline_and_leading_dollar() {
+        let cmd = "$x=41\n$x+1";
+        assert_eq!(
+            command_payload(ShellKind::Pwsh, cmd),
+            "\x1b[200~$x=41\n$x+1\x1b[201~\r"
+        );
+        assert_eq!(
+            command_payload(ShellKind::GitBash, cmd),
+            "\x1b[200~$x=41\n$x+1\x1b[201~\r"
+        );
+        assert_eq!(
+            command_payload(ShellKind::Cmd, "echo a\necho b"),
+            "echo a\recho b\r"
+        );
+    }
+
+    #[test]
+    fn clean_recent_reports_truncation() {
+        let mut recent = VecDeque::new();
+        assert!(!push_clean_recent(&mut recent, "hello\n"));
+        let big = "x".repeat(MAX_CLEAN_OUTPUT_CHARS + 10);
+        assert!(push_clean_recent(&mut recent, &big));
+        assert!(recent.len() <= MAX_CLEAN_OUTPUT_CHARS);
+    }
+
+    #[cfg(windows)]
+    async fn wait_for_pwsh_history(
+        sess: &Arc<PtySession>,
+        expected_len: usize,
+    ) -> term_core::CommandHistoryEntry {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let snap = sess.snapshot();
+            if snap.command_history.len() >= expected_len {
+                let entry = snap.command_history[expected_len - 1].clone();
+                if entry.status != CommandRunStatus::Running && snap.state == CommandState::Idle {
+                    return entry;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for pwsh history #{expected_len}; snapshot={snap:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pwsh_agent_commands_preserve_text_and_report_failures() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("cwt-issue9-pwsh-{}", Uuid::new_v4().simple()));
+        let audit = AuditLogger::new(tmp_dir.clone(), true);
+        let manager = SessionManager::new(tmp_dir.clone(), tmp_dir.clone(), audit);
+        let sess = manager
+            .create(
+                ShellKind::Pwsh,
+                None,
+                Some(tmp_dir.to_string_lossy().into_owned()),
+                Some("issue9".to_string()),
+                120,
+                32,
+            )
+            .expect("create pwsh session");
+        let session_id = sess.snapshot().id;
+
+        // Wait for the first prompt/OSC integration before submitting.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !sess.snapshot().recent_output.contains("PS ") {
+            assert!(Instant::now() < deadline, "pwsh prompt did not appear");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        sess.run_command("$x=41\n$x+1".to_string(), "issue9_test".to_string())
+            .await
+            .expect("leading-dollar multiline command");
+        let entry = wait_for_pwsh_history(&sess, 1).await;
+        assert_eq!(entry.command, "$x=41\n$x+1");
+        assert_eq!(entry.status, CommandRunStatus::Finished);
+        assert_eq!(entry.exit_code, Some(0));
+        assert!(
+            sess.snapshot().recent_output.contains("42"),
+            "expected 42 in output: {:?}",
+            sess.snapshot().recent_output
+        );
+
+        sess.run_command(
+            "foreach ($i in 1..2) {\n  Write-Output \"item-$i\"\n}".to_string(),
+            "issue9_test".to_string(),
+        )
+        .await
+        .expect("multiline foreach command");
+        let entry = wait_for_pwsh_history(&sess, 2).await;
+        assert_eq!(entry.status, CommandRunStatus::Finished);
+        assert_eq!(entry.exit_code, Some(0));
+        let out = sess.snapshot().recent_output;
+        assert!(
+            out.contains("item-1") && out.contains("item-2"),
+            "output: {out:?}"
+        );
+
+        sess.run_command("$ = 1".to_string(), "issue9_test".to_string())
+            .await
+            .expect("parser-error command submission");
+        let entry = wait_for_pwsh_history(&sess, 3).await;
+        assert_eq!(entry.status, CommandRunStatus::Failed);
+        assert_ne!(entry.exit_code, Some(0));
+
+        sess.run_command(
+            "__cwt_missing_cmdlet__".to_string(),
+            "issue9_test".to_string(),
+        )
+        .await
+        .expect("unknown-cmdlet command submission");
+        let entry = wait_for_pwsh_history(&sess, 4).await;
+        assert_eq!(entry.status, CommandRunStatus::Failed);
+        assert_ne!(entry.exit_code, Some(0));
+
+        sess.run_command("cmd /c exit 3".to_string(), "issue9_test".to_string())
+            .await
+            .expect("native exit command");
+        let entry = wait_for_pwsh_history(&sess, 5).await;
+        assert_eq!(entry.status, CommandRunStatus::Failed);
+        assert_eq!(entry.exit_code, Some(3));
+
+        assert!(manager.remove(&session_id));
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
