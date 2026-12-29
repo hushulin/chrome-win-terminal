@@ -12,7 +12,6 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use term_core::ShellKind;
-use uuid::Uuid;
 
 struct CliArgs {
     port: u16,
@@ -121,14 +120,9 @@ async fn main() {
     let dir = state_dir();
     let _ = fs::create_dir_all(&dir);
 
-    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let token_path = dir.join("token");
-    if let Err(e) = fs::write(&token_path, &token) {
-        eprintln!(
-            "Warning: failed writing token file {}: {e}",
-            token_path.display()
-        );
-    }
+    // No auth token: loopback bind + Origin/Host guard (see auth.rs).
+    // Remove the legacy token file from pre-no-token versions.
+    let _ = fs::remove_file(dir.join("token"));
 
     let audit = AuditLogger::new(dir.clone(), args.headless_deny);
     let sessions = SessionManager::new(dir.clone(), args.default_cwd.clone(), audit);
@@ -140,10 +134,7 @@ async fn main() {
     }
 
     let state = Arc::new(AppState {
-        auth: AuthConfig {
-            token: token.clone(),
-            port: args.port,
-        },
+        auth: AuthConfig,
         sessions,
         web_dir: args.web_dir,
     });
@@ -162,8 +153,7 @@ async fn main() {
         "Chrome Win Terminal Daemon listening on http://127.0.0.1:{}",
         args.port
     );
-    println!("Open URL: http://127.0.0.1:{}/#token={}", args.port, token);
-    println!("Token file: {}", token_path.display());
+    println!("Open URL: http://127.0.0.1:{}/", args.port);
     println!("Audit log:  {}", dir.join("audit.jsonl").display());
     println!("ConPTY:     {}", conpty_backend);
     println!("============================================================");

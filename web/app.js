@@ -1,5 +1,4 @@
 (() => {
-  const TOKEN_KEY = "cwt_daemon_token";
   const DEFAULT_INSTANCE = "default";
   const BASE_DOCUMENT_TITLE = document.title || "Local Windows Terminal (Chrome + Muse)";
 
@@ -40,12 +39,8 @@
     viewRecentBtn: document.getElementById("view-mode-recent-btn"),
     viewScreenBtn: document.getElementById("view-mode-screen-btn"),
     copyOutputBtn: document.getElementById("copy-output-btn"),
-    authModal: document.getElementById("auth-modal"),
-    authInput: document.getElementById("auth-token-input"),
-    authSubmit: document.getElementById("auth-submit-btn"),
   };
 
-  let token = extractToken();
   let sessions = [];
   let activeSessionId = null;
   let activeSnapshot = null;
@@ -83,40 +78,17 @@
     return instanceCtx.isExplicit ? "pwsh" : "git_bash";
   }
 
-  function extractToken() {
-    const hash = window.location.hash || "";
-    const m = hash.match(/token=([a-zA-Z0-9_-]+)/);
-    if (m && m[1]) {
-      sessionStorage.setItem(TOKEN_KEY, m[1]);
-      history.replaceState(null, "", window.location.pathname + window.location.search);
-      return m[1];
-    }
-    return sessionStorage.getItem(TOKEN_KEY) || "";
-  }
-
   async function api(path, options = {}) {
     const headers = Object.assign(
-      { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      { "Content-Type": "application/json" },
       options.headers || {}
     );
     const resp = await fetch(path, { ...options, headers });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      if (resp.status === 401) {
-        showAuthModal();
-      }
       throw new Error(data.error || `HTTP ${resp.status}`);
     }
     return data;
-  }
-
-  function showAuthModal() {
-    els.authModal.classList.remove("hidden");
-    els.authInput.focus();
-  }
-
-  function hideAuthModal() {
-    els.authModal.classList.add("hidden");
   }
 
   function showNotice(message, level = "warn") {
@@ -494,7 +466,7 @@
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const url = `${proto}//${window.location.host}/ws/sessions/${encodeURIComponent(
       sessionId
-    )}?token=${encodeURIComponent(token)}`;
+    )}`;
 
     els.wsBadge.textContent = "WS: Connecting...";
     ws = new WebSocket(url);
@@ -641,11 +613,6 @@
 
   async function bootstrap() {
     updateDocumentTitle();
-    if (!token) {
-      showAuthModal();
-      return;
-    }
-    hideAuthModal();
     try {
       sessions = await api(`/api/sessions?owner=${encodeURIComponent(instanceOwner)}`);
       if (sessions.length === 0) {
@@ -703,14 +670,6 @@
       showNotice("Copied terminal output to clipboard.", "info");
     } catch {
       showNotice("Clipboard write denied by browser.", "warn");
-    }
-  };
-
-  els.authSubmit.onclick = () => {
-    token = els.authInput.value.trim();
-    if (token) {
-      sessionStorage.setItem(TOKEN_KEY, token);
-      bootstrap();
     }
   };
 

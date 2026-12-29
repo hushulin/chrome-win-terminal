@@ -20,13 +20,7 @@ pub struct AppState {
 }
 
 #[derive(Deserialize, Default)]
-pub struct TokenQuery {
-    token: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
 pub struct ListSessionsQuery {
-    token: Option<String>,
     owner: Option<String>,
 }
 
@@ -95,21 +89,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-fn check_auth(state: &AppState, headers: &HeaderMap, q: Option<&str>) -> Result<(), Response> {
-    if !state.auth.validate_origin(headers) {
+fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    if !state.auth.validate_host(headers) || !state.auth.validate_origin(headers) {
         return Err((
             StatusCode::FORBIDDEN,
             Json(ApiError {
-                error: "Origin not allowed.".to_string(),
-            }),
-        )
-            .into_response());
-    }
-    if !state.auth.validate_token(headers, q) {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(ApiError {
-                error: "Missing or invalid auth token.".to_string(),
+                error: "Only loopback Host/Origin allowed.".to_string(),
             }),
         )
             .into_response());
@@ -169,7 +154,7 @@ async fn list_sessions(
     headers: HeaderMap,
     Query(q): Query<ListSessionsQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
     Json(state.sessions.list_by_owner(q.owner.as_deref())).into_response()
@@ -178,10 +163,9 @@ async fn list_sessions(
 async fn create_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
     Json(req): Json<CreateSessionReq>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
     match state
@@ -201,9 +185,8 @@ async fn get_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
     match state.sessions.get(&id) {
@@ -222,9 +205,8 @@ async fn get_session_history(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
     match state.sessions.get(&id) {
@@ -243,9 +225,8 @@ async fn delete_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
     if state.sessions.remove(&id) {
@@ -265,10 +246,9 @@ async fn run_command(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
     Json(req): Json<RunCommandReq>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
     let Some(sess) = state.sessions.get(&id) else {
@@ -290,9 +270,8 @@ async fn interrupt_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
     let Some(sess) = state.sessions.get(&id) else {
@@ -323,10 +302,9 @@ async fn resize_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
     Json(req): Json<ResizeReq>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
     let Some(sess) = state.sessions.get(&id) else {
@@ -359,10 +337,9 @@ async fn lock_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
     Json(req): Json<LockReq>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
     let Some(sess) = state.sessions.get(&id) else {
@@ -381,10 +358,9 @@ async fn ws_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+    if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
     let Some(sess) = state.sessions.get(&id) else {
@@ -637,10 +613,7 @@ mod tests {
         let audit = crate::approval::AuditLogger::new(tmp_dir.clone(), true);
         let sessions = SessionManager::new(tmp_dir.clone(), tmp_dir.clone(), audit.clone());
         let state = Arc::new(AppState {
-            auth: AuthConfig {
-                token: "test-token".to_string(),
-                port: 17890,
-            },
+            auth: AuthConfig,
             sessions,
             web_dir: tmp_dir.clone(),
         });
@@ -670,7 +643,6 @@ mod tests {
             State(Arc::clone(&state)),
             HeaderMap::new(),
             Query(ListSessionsQuery {
-                token: Some("test-token".to_string()),
                 owner: None,
             }),
         )
@@ -687,7 +659,6 @@ mod tests {
             State(Arc::clone(&state)),
             HeaderMap::new(),
             Query(ListSessionsQuery {
-                token: Some("test-token".to_string()),
                 owner: Some("codegraph".to_string()),
             }),
         )
@@ -707,7 +678,6 @@ mod tests {
             State(Arc::clone(&state)),
             HeaderMap::new(),
             Query(ListSessionsQuery {
-                token: Some("test-token".to_string()),
                 owner: Some("default".to_string()),
             }),
         )
@@ -751,9 +721,6 @@ mod tests {
             State(Arc::clone(&state)),
             Path("s-hist".to_string()),
             HeaderMap::new(),
-            Query(TokenQuery {
-                token: Some("test-token".to_string()),
-            }),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -771,9 +738,6 @@ mod tests {
             State(state),
             Path("does-not-exist".to_string()),
             HeaderMap::new(),
-            Query(TokenQuery {
-                token: Some("test-token".to_string()),
-            }),
         )
         .await;
         assert_eq!(resp_missing.status(), StatusCode::NOT_FOUND);
