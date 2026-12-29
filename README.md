@@ -43,7 +43,7 @@ One daemon, many isolated instances. Each browser tab can carry an instance name
 
 ## Run Command History (v0.1.3+)
 
-The Agent Control Surface shows a **History** section for the current session: the latest 100 agent-submitted commands with source, instance, start/finish time, status (`running` / `finished` / `failed` / `blocked` / `denied`), and exit code — blocked and denied commands are recorded too. Newest first; clicking an entry fills the command input without executing it. Agent commands are submitted with bracketed paste in PowerShell/Git Bash so multi-line scripts and leading `$` assignments are preserved. When clean output exceeds the mirror cap, the snapshot sets `recent_output_truncated` with total/shown byte counts and the UI shows a truncation marker. History lives in daemon memory (survives page refresh, not daemon restart); the full audit trail remains in `~/.chrome-win-terminal/audit.jsonl`.
+The Agent Control Surface shows a **History** section for the current session: the latest 100 agent-submitted commands with source, instance, start/finish time, status (`running` / `finished` / `failed` / `blocked` / `denied`), and exit code — blocked and denied commands are recorded too. Newest first; clicking an entry fills the command input without executing it. Agent commands are submitted as an encoded single-line script block in PowerShell/Git Bash so multi-line scripts and leading `$` assignments are preserved. When clean output exceeds the mirror cap, the snapshot sets `recent_output_truncated` with total/shown byte counts and the UI shows a truncation marker. History lives in daemon memory (survives page refresh, not daemon restart); the full audit trail remains in `~/.chrome-win-terminal/audit.jsonl`.
 
 ## Daemon Lifecycle
 

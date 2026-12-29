@@ -133,13 +133,43 @@ fn drain_pending_output_utf8(pending: &mut Vec<u8>) -> String {
     out
 }
 
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 fn command_payload(shell: ShellKind, command: &str) -> String {
+    // PSReadLine/readline keystroke handling is not a faithful transport for
+    // agent scripts: a bare LF is not Enter (multi-line input collapses), and
+    // bracketed paste is not honored through ConPTY in the Windows CI test.
+    // Send one ASCII line that decodes and executes the exact submitted text
+    // in the current shell scope. History/audit/policy still use the original.
+    let encoded = base64_encode(command.as_bytes());
     match shell {
-        ShellKind::Pwsh | ShellKind::GitBash => {
-            // A literal paste terminator inside the command would end the
-            // paste early; strip only that control sequence, never user text.
-            let safe = command.replace("\x1b[201~", "");
-            format!("\x1b[200~{safe}\x1b[201~\r")
+        ShellKind::Pwsh => format!(
+            ". ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))))\r"
+        ),
+        ShellKind::GitBash => {
+            format!("eval \"$(printf %s '{encoded}' | base64 -d)\"\r")
         }
         ShellKind::Cmd => {
             let normalized = command.replace("\r\n", "\r").replace('\n', "\r");
@@ -699,9 +729,9 @@ impl PtySession {
             id
         };
 
-        // Bracketed paste (Pwsh/Git Bash) preserves internal newlines and the
-        // first character; a bare LF is not Enter in PSReadLine and used to
-        // collapse multi-line scripts. Write outside SessionInner lock.
+        // Encoded single-line payload (Pwsh/Git Bash) preserves internal
+        // newlines and the first character; raw LF is not Enter in PSReadLine
+        // and used to collapse multi-line scripts. Write outside the lock.
         let payload = command_payload(shell, &trimmed);
         let writer = Arc::clone(&self.writer);
         let write_result = tokio::task::spawn_blocking(move || {
@@ -1396,7 +1426,7 @@ pub(crate) mod tests {
         assert_eq!(run_snap.state, CommandState::Running);
         assert_eq!(
             String::from_utf8_lossy(&written_a.lock().unwrap()),
-            "echo ok\r\x1b[200~echo hi\x1b[201~\r"
+            "echo ok\reval \"$(printf %s 'ZWNobyBoaQ==' | base64 -d)\"\r"
         );
 
         // Manager listing and sibling session remain healthy.
@@ -2251,11 +2281,11 @@ pub(crate) mod tests {
         let cmd = "$x=41\n$x+1";
         assert_eq!(
             command_payload(ShellKind::Pwsh, cmd),
-            "\x1b[200~$x=41\n$x+1\x1b[201~\r"
+            ". ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('JHg9NDEKJHgrMQ=='))))\r"
         );
         assert_eq!(
             command_payload(ShellKind::GitBash, cmd),
-            "\x1b[200~$x=41\n$x+1\x1b[201~\r"
+            "eval \"$(printf %s 'JHg9NDEKJHgrMQ==' | base64 -d)\"\r"
         );
         assert_eq!(
             command_payload(ShellKind::Cmd, "echo a\necho b"),
