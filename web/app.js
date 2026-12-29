@@ -64,6 +64,7 @@
   let lastAppliedSessionId = null;
   let lastAppliedVersion = 0;
   let pendingSnapshot = null;
+  let activeNotice = null; // { sessionId, owner, kind } for lifecycle checks
   let snapshotRafId = null;
 
   function updateDocumentTitle() {
@@ -91,7 +92,14 @@
     return data;
   }
 
-  function showNotice(message, level = "warn") {
+  function showNotice(message, level = "warn", meta = null) {
+    activeNotice = meta
+      ? {
+          sessionId: meta.session_id || activeSessionId,
+          owner: meta.owner || instanceOwner,
+          kind: meta.kind || "info",
+        }
+      : { sessionId: activeSessionId, owner: instanceOwner, kind: "local" };
     els.noticeBanner.textContent = message;
     els.noticeBanner.classList.remove("hidden", "error");
     if (level === "error") {
@@ -100,6 +108,7 @@
   }
 
   function clearNotice() {
+    activeNotice = null;
     els.noticeBanner.classList.add("hidden");
     els.noticeBanner.textContent = "";
   }
@@ -231,13 +240,19 @@
     if (status === "denied") {
       return { label: "DENIED", cls: "history-status-denied" };
     }
+    if (status === "failed") {
+      return {
+        label: entry && entry.exit_code != null ? `EXIT ${entry.exit_code}` : "FAILED",
+        cls: "history-status-fail",
+      };
+    }
     if (entry && entry.exit_code != null) {
       if (entry.exit_code === 0) {
         return { label: "OK 0", cls: "history-status-ok" };
       }
       return { label: `EXIT ${entry.exit_code}`, cls: "history-status-fail" };
     }
-    return { label: "FINISHED", cls: "history-status-ok" };
+    return { label: "FINISHED ?", cls: "history-status-fail" };
   }
 
   function renderHistory(snap, force = false) {
@@ -353,6 +368,16 @@
       return;
     }
 
+    // Approval notices are only valid while this session awaits approval.
+    if (
+      activeNotice &&
+      activeNotice.kind === "approval" &&
+      activeNotice.sessionId === snap.id &&
+      snap.state !== "AWAITING_APPROVAL"
+    ) {
+      clearNotice();
+    }
+
     activeSnapshot = snap;
     lastAppliedSessionId = snap.id;
     lastAppliedVersion = incomingVersion;
@@ -415,10 +440,15 @@
 
     // Clean plain-text DOM mirror for Muse Chrome Extension:
     // skip rewrite when unchanged, and only auto-scroll when user is near bottom.
-    const text =
+    let text =
       viewMode === "recent" && snap.recent_output && snap.recent_output.trim().length > 0
         ? snap.recent_output
         : snap.screen_text || "(empty screen)";
+    if (viewMode === "recent" && snap.recent_output_truncated) {
+      const shown = snap.recent_output_shown_bytes ?? snap.recent_output.length;
+      const total = snap.recent_output_total_bytes ?? shown;
+      text = `[Output truncated: showing last ${shown} of ${total} bytes]\n${text}`;
+    }
     if (text !== lastMirrorText) {
       const stickToBottom = !hasRenderedMirror || isNearBottom(els.outputMirror);
       const prevScrollTop = els.outputMirror.scrollTop;
@@ -484,7 +514,11 @@
         } else if (msg.type === "snapshot" && msg.snapshot) {
           scheduleApplySnapshot(msg.snapshot);
         } else if (msg.type === "notice") {
-          showNotice(msg.message, msg.level);
+          // Ignore notices for another session/instance; approval notices are
+          // cleared by applySnapshot once the state leaves AWAITING_APPROVAL.
+          if (msg.session_id && msg.session_id !== sessionId) return;
+          if (msg.owner && msg.owner !== instanceOwner) return;
+          showNotice(msg.message, msg.level, msg);
         } else if (msg.type === "error") {
           showNotice(msg.message, "error");
         }

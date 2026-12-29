@@ -62,6 +62,7 @@ pub fn normalize_owner(owner: Option<&str>) -> String {
 pub enum CommandRunStatus {
     Running,
     Finished,
+    Failed,
     Blocked,
     Denied,
 }
@@ -99,6 +100,15 @@ pub struct SessionSnapshot {
     pub version: u64,
     pub screen_text: String,
     pub recent_output: String,
+    /// True when older clean output was dropped from `recent_output` for this run.
+    #[serde(default)]
+    pub recent_output_truncated: bool,
+    /// Total clean-output bytes observed for the current run, including dropped bytes.
+    #[serde(default)]
+    pub recent_output_total_bytes: u64,
+    /// Clean-output bytes currently present in `recent_output`.
+    #[serde(default)]
+    pub recent_output_shown_bytes: u64,
     #[serde(default)]
     pub command_history: Vec<CommandHistoryEntry>,
 }
@@ -131,8 +141,21 @@ pub enum ServerMessage {
     Output { data: String },
     /// Periodic / event-driven structured snapshot for the Muse DOM mirror.
     Snapshot { snapshot: SessionSnapshot },
-    /// Policy or approval event notice.
-    Notice { level: String, message: String },
+    /// Policy or approval event notice. The session/owner/kind fields let the
+    /// browser discard notices for another session and clear approval notices
+    /// once the session leaves `AWAITING_APPROVAL`.
+    Notice {
+        level: String,
+        message: String,
+        #[serde(default)]
+        session_id: String,
+        #[serde(default)]
+        owner: String,
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        command_id: Option<u64>,
+    },
     /// Error response.
     Error { message: String },
 }
@@ -181,6 +204,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&CommandRunStatus::Finished).unwrap(),
             "\"finished\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CommandRunStatus::Failed).unwrap(),
+            "\"failed\""
         );
         assert_eq!(
             serde_json::to_string(&CommandRunStatus::Blocked).unwrap(),
