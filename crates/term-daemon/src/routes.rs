@@ -642,9 +642,7 @@ mod tests {
         let resp_all = list_sessions(
             State(Arc::clone(&state)),
             HeaderMap::new(),
-            Query(ListSessionsQuery {
-                owner: None,
-            }),
+            Query(ListSessionsQuery { owner: None }),
         )
         .await;
         assert_eq!(resp_all.status(), StatusCode::OK);
@@ -658,9 +656,7 @@ mod tests {
         let resp_cg = list_sessions(
             State(Arc::clone(&state)),
             HeaderMap::new(),
-            Query(ListSessionsQuery {
-                owner: Some("codegraph".to_string()),
-            }),
+            Query(ListSessionsQuery { owner: Some("codegraph".to_string()) }),
         )
         .await;
         assert_eq!(resp_cg.status(), StatusCode::OK);
@@ -677,9 +673,7 @@ mod tests {
         let resp_def = list_sessions(
             State(Arc::clone(&state)),
             HeaderMap::new(),
-            Query(ListSessionsQuery {
-                owner: Some("default".to_string()),
-            }),
+            Query(ListSessionsQuery { owner: Some("default".to_string()) }),
         )
         .await;
         assert_eq!(resp_def.status(), StatusCode::OK);
