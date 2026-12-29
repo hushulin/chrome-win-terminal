@@ -89,14 +89,6 @@
     </main>
   </div>
 
-  <!-- Auth Token Prompt (only shown if URL #token=... is absent) -->
-  <div id="auth-modal" class="auth-modal hidden" role="dialog" aria-label="Daemon Authentication">
-    <div class="auth-card">
-      <h2>Connect to Local Rust ConPTY Daemon</h2>
-      <p>Paste the token from <code>~/.chrome-win-terminal/token</code> or open via <code>start.ps1</code>.</p>
-      <input id="auth-token-input" type="password" aria-label="Auth Token" placeholder="Paste daemon token..." />
-      <button id="auth-submit-btn" class="btn-primary" aria-label="Connect Daemon">Connect</button>
-    </div>
   </div>
 
   <script src="/vendor/xterm.js"></script>

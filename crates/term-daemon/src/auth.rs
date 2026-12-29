@@ -1,51 +1,79 @@
 use axum::http::HeaderMap;
 
-#[derive(Clone)]
-pub struct AuthConfig {
-    pub token: String,
-    pub port: u16,
-}
+/// Loopback-only guard. The daemon binds 127.0.0.1 and runs on a controlled
+/// local machine, so there is no auth token. What remains is protection
+/// against drive-by web pages: a malicious site in the user's browser could
+/// otherwise POST to 127.0.0.1 (CSRF) or reach it via DNS rebinding.
+#[derive(Clone, Default)]
+pub struct AuthConfig;
 
 impl AuthConfig {
-    pub fn validate_origin(&self, headers: &HeaderMap) -> bool {
-        let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) else {
-            // Non-browser local clients (e.g. curl/CLI with Bearer token) omit Origin.
+    /// Host must be a loopback literal (blocks DNS rebinding, where a public
+    /// hostname resolves to 127.0.0.1 but keeps its own Host header).
+    /// A missing Host (HTTP/1.0 local clients) is allowed.
+    pub fn validate_host(&self, headers: &HeaderMap) -> bool {
+        let Some(host) = headers.get("host").and_then(|v| v.to_str().ok()) else {
             return true;
         };
-        let allowed_ip = format!("http://127.0.0.1:{}", self.port);
-        let allowed_local = format!("http://localhost:{}", self.port);
-        origin == allowed_ip || origin == allowed_local
+        is_loopback_authority(host.trim())
     }
 
-    pub fn validate_token(&self, headers: &HeaderMap, query_token: Option<&str>) -> bool {
-        if let Some(q) = query_token {
-            if constant_time_eq(q.as_bytes(), self.token.as_bytes()) {
-                return true;
-            }
-        }
-        if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
-            if let Some(bearer) = auth.strip_prefix("Bearer ") {
-                if constant_time_eq(bearer.trim().as_bytes(), self.token.as_bytes()) {
-                    return true;
-                }
-            }
-        }
-        if let Some(hdr) = headers.get("x-auth-token").and_then(|v| v.to_str().ok()) {
-            if constant_time_eq(hdr.trim().as_bytes(), self.token.as_bytes()) {
-                return true;
-            }
-        }
-        false
+    /// Origin, when present, must be a loopback http origin (blocks CSRF
+    /// from arbitrary web pages). Non-browser local clients (curl/CLI)
+    /// omit Origin and are allowed.
+    pub fn validate_origin(&self, headers: &HeaderMap) -> bool {
+        let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) else {
+            return true;
+        };
+        let Some(authority) = origin.trim().strip_prefix("http://") else {
+            return false;
+        };
+        is_loopback_authority(authority)
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+fn is_loopback_authority(authority: &str) -> bool {
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => authority,
+    };
+    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
     }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+
+    #[test]
+    fn loopback_host_and_origin_pass_without_token() {
+        let auth = AuthConfig;
+        assert!(auth.validate_host(&headers(&[("host", "127.0.0.1:17890")])));
+        assert!(auth.validate_host(&headers(&[("host", "localhost:17890")])));
+        assert!(auth.validate_host(&headers(&[])));
+        assert!(auth.validate_origin(&headers(&[("origin", "http://127.0.0.1:17890")])));
+        assert!(auth.validate_origin(&headers(&[("origin", "http://localhost:17890")])));
+        assert!(auth.validate_origin(&headers(&[])));
     }
-    diff == 0
+
+    #[test]
+    fn foreign_host_and_origin_rejected() {
+        let auth = AuthConfig;
+        assert!(!auth.validate_host(&headers(&[("host", "evil.example.com")])));
+        assert!(!auth.validate_host(&headers(&[("host", "evil.example.com:17890")])));
+        assert!(!auth.validate_origin(&headers(&[("origin", "https://evil.example.com")])));
+        assert!(!auth.validate_origin(&headers(&[("origin", "http://127.0.0.1.evil.com:17890")])));
+        assert!(!auth.validate_origin(&headers(&[("origin", "null")])));
+    }
 }

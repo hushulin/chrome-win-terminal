@@ -28,14 +28,14 @@ Options:
 - `.\start.ps1 -LocalBuild [-Release]` — build and launch from local Cargo sources instead of GitHub Release
 - `.\start.ps1 -Shell pwsh` — start with PowerShell 7 instead of Git Bash
 - `.\start.ps1 -Port 17890 -Cwd C:\path\to\workspace` — custom port or starting directory
-- `.\start.ps1 -NoBrowser` — start daemon only and print the tokenized URL
+- `.\start.ps1 -NoBrowser` — start daemon only and print the URL
 - `.\start.ps1 -Instance <name>` — open a tab scoped to instance `<name>` (see Multi-Instance below); if the daemon is already running this only opens a tab, it never restarts it
 
 ## Multi-Instance (v0.1.3+)
 
 One daemon, many isolated instances. Each browser tab can carry an instance name via `?instance=<name>`; sessions belong to an instance (`owner`) and a tab only sees its own instance's sessions, lock state, output mirror, approval banner, and command history — so several agents/chats can share one daemon without stepping on each other.
 
-- Open `http://127.0.0.1:17890/?instance=work` (plus the `#token=...` fragment) or run `.\start.ps1 -Instance work`.
+- Open `http://127.0.0.1:17890/?instance=work` or run `.\start.ps1 -Instance work`.
 - An instance with no sessions auto-creates a PowerShell 7 session; it never grabs another instance's session.
 - Page title and the native approval dialog show the instance name, so you know which agent is asking.
 - Opening without `?instance=` keeps the legacy behavior (instance `default`).
@@ -51,6 +51,6 @@ The Agent Control Surface shows a **History** section for the current session: t
 
 ## Security Notes
 
-- Daemon binds strictly to `127.0.0.1` with a 256-bit random token stored in `~/.chrome-win-terminal/token` and passed via URL hash fragment (`#token=...`).
-- Every REST and WebSocket request validates `Origin` against `127.0.0.1:<port>` / `localhost:<port>`.
+- Daemon binds strictly to `127.0.0.1` and has no auth token: it runs on a controlled local machine, and plain URLs make tab sharing trivial.
+- Every REST and WebSocket request must carry a loopback `Host` (`127.0.0.1` / `localhost`, blocks DNS rebinding) and, when present, a loopback `http://` `Origin` (blocks drive-by web pages from POSTing to the daemon). Non-browser local clients without an `Origin` are allowed.
 - Toggle **Agent Mode: LOCKED** in the top bar whenever you want to temporarily freeze web/agent command submissions while keeping manual terminal typing active.

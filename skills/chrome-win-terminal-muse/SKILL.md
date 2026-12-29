@@ -52,8 +52,8 @@ Follow this exact 5-step loop for every local command:
 
 When running a local CLI agent (such as `muse` CLI) on the same Windows host, it can also talk directly to the daemon instead of clicking the browser:
 
-- Read auth token from `C:\Users\<user>\.chrome-win-terminal\token`.
-- `GET http://127.0.0.1:17890/api/sessions` (`Authorization: Bearer <token>`)
+- No auth token: loopback bind plus Host/Origin guard. Send no `Origin` header (or a loopback one) and keep `Host: 127.0.0.1:17890`.
+- `GET http://127.0.0.1:17890/api/sessions`
 - `POST http://127.0.0.1:17890/api/sessions/<id>/run` with `{"command":"...","source":"muse_cli"}`
 - `GET http://127.0.0.1:17890/api/sessions/<id>` -> read `state`, `last_exit_code`, `cwd`, `recent_output`, `screen_text`
 - `POST http://127.0.0.1:17890/api/sessions/<id>/interrupt`

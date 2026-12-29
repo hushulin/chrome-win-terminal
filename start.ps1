@@ -11,7 +11,6 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-$TokenFile = Join-Path $env:USERPROFILE ".chrome-win-terminal\token"
 $TrimmedInstance = if ($null -ne $Instance) { $Instance.Trim() } else { "" }
 $InstanceQuery = if ([string]::IsNullOrWhiteSpace($TrimmedInstance)) {
     ""
@@ -196,18 +195,8 @@ function Resolve-LatestReleaseBinary {
 }
 
 if (Test-DaemonHealthy -TargetPort $Port) {
-    if (-not (Test-Path $TokenFile)) {
-        Write-Error "Daemon is running on http://127.0.0.1:$Port, but token file was not found: $TokenFile"
-        exit 1
-    }
-    $Token = (Get-Content -Raw $TokenFile).Trim()
-    if ([string]::IsNullOrWhiteSpace($Token)) {
-        Write-Error "Daemon is running on http://127.0.0.1:$Port, but token file is empty: $TokenFile"
-        exit 1
-    }
-
     $DisplayUrl = "http://127.0.0.1:$Port/$InstanceQuery"
-    $Url = "http://127.0.0.1:$Port/$InstanceQuery#token=$Token"
+    $Url = $DisplayUrl
 
     Write-Host "[chrome-win-terminal] Daemon already running on http://127.0.0.1:$Port; opening tab without restarting." -ForegroundColor Green
     Write-Host "[chrome-win-terminal] Target: $DisplayUrl" -ForegroundColor Cyan
@@ -275,8 +264,7 @@ if (-not $Ready) {
     exit 1
 }
 
-$Token = (Get-Content -Raw $TokenFile).Trim()
-$Url = "http://127.0.0.1:$Port/$InstanceQuery#token=$Token"
+$Url = "http://127.0.0.1:$Port/$InstanceQuery"
 
 Write-Host ""
 Write-Host "Ready! Open in Chrome:" -ForegroundColor Yellow
