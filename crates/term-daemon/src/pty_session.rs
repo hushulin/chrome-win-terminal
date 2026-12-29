@@ -166,7 +166,7 @@ fn command_payload(shell: ShellKind, command: &str) -> String {
     let encoded = base64_encode(command.as_bytes());
     match shell {
         ShellKind::Pwsh => format!(
-            "$global:LASTEXITCODE=0; try {{ . ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))); if ($LASTEXITCODE) {{ $global:__cwt_force_exit=$LASTEXITCODE; Get-Item -LiteralPath '__cwt_native_failure__' -ErrorAction SilentlyContinue }} }} catch {{ $global:__cwt_force_exit=1; $global:LASTEXITCODE=1; Write-Error -Message $_.Exception.Message -ErrorAction Continue }}\r"
+            "try {{ $global:LASTEXITCODE=0; . ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))); if ($LASTEXITCODE) {{ $global:__cwt_force_exit=$LASTEXITCODE; Get-Item -LiteralPath '__cwt_native_failure__' -ErrorAction SilentlyContinue }} }} catch {{ $global:__cwt_force_exit=1; $global:LASTEXITCODE=1; Write-Error -Message $_.Exception.Message -ErrorAction Continue }}\r"
         ),
         ShellKind::GitBash => {
             format!("eval \"$(printf %s '{encoded}' | base64 -d)\"\r")
@@ -2281,7 +2281,11 @@ pub(crate) mod tests {
         let cmd = "$x=41\n$x+1";
         assert_eq!(
             command_payload(ShellKind::Pwsh, cmd),
-            "$global:LASTEXITCODE=0; try { . ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('JHg9NDEKJHgrMQ==')))); if ($LASTEXITCODE) { $global:__cwt_force_exit=$LASTEXITCODE; Get-Item -LiteralPath '__cwt_native_failure__' -ErrorAction SilentlyContinue } } catch { $global:__cwt_force_exit=1; $global:LASTEXITCODE=1; Write-Error -Message $_.Exception.Message -ErrorAction Continue }\r"
+            "try { $global:LASTEXITCODE=0; . ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('JHg9NDEKJHgrMQ==')))); if ($LASTEXITCODE) { $global:__cwt_force_exit=$LASTEXITCODE; Get-Item -LiteralPath '__cwt_native_failure__' -ErrorAction SilentlyContinue } } catch { $global:__cwt_force_exit=1; $global:LASTEXITCODE=1; Write-Error -Message $_.Exception.Message -ErrorAction Continue }\r"
+        );
+        assert!(
+            !command_payload(ShellKind::Pwsh, cmd).starts_with('$'),
+            "payload must not start with $: local PSReadLine can swallow it"
         );
         assert_eq!(
             command_payload(ShellKind::GitBash, cmd),
