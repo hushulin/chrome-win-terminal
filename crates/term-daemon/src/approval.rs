@@ -25,6 +25,8 @@ struct AuditRecord<'a> {
     command: &'a str,
     risk: String,
     rule: Option<&'a str>,
+    matched_needle: Option<&'a str>,
+    matched_span: Option<(usize, usize)>,
     outcome: &'a str,
 }
 
@@ -57,6 +59,8 @@ impl AuditLogger {
             command,
             risk: format!("{:?}", decision.level),
             rule: decision.matched_rule.as_deref(),
+            matched_needle: decision.matched_needle.as_deref(),
+            matched_span: decision.matched_span,
             outcome,
         };
         if let Ok(line) = serde_json::to_string(&rec) {
@@ -188,6 +192,8 @@ mod tests {
             level: RiskLevel::Blocked,
             reason: "Sensitive key".to_string(),
             matched_rule: Some("credential_exfil".to_string()),
+            matched_needle: Some("/.ssh".to_string()),
+            matched_span: Some((5, 10)),
         };
 
         logger.log(
@@ -207,6 +213,8 @@ mod tests {
         assert_eq!(parsed["session_id"], "sess-99");
         assert_eq!(parsed["outcome"], "blocked");
         assert_eq!(parsed["source"], "chrome_agent_ui");
+        assert_eq!(parsed["matched_needle"], "/.ssh");
+        assert_eq!(parsed["matched_span"], serde_json::json!([5, 10]));
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

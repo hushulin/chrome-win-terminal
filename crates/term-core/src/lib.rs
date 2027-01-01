@@ -37,6 +37,13 @@ pub struct PolicyDecision {
     pub level: RiskLevel,
     pub reason: String,
     pub matched_rule: Option<String>,
+    /// Exact needle that matched, for audit/approval-dialog diagnosis.
+    #[serde(default)]
+    pub matched_needle: Option<String>,
+    /// Byte range of the match in the normalized command (lowercased,
+    /// whitespace-collapsed, pipe-spacing canonicalized), not the raw input.
+    #[serde(default)]
+    pub matched_span: Option<(usize, usize)>,
 }
 
 /// Default session owner/instance name when none is specified.

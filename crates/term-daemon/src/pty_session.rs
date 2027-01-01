@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use term_core::osc::{AnsiTextCleaner, OscEvent, OscScanner};
-use term_core::policy::evaluate_command;
+use term_core::policy::evaluate_command_in_shell;
 use term_core::{
     normalize_owner, CommandHistoryEntry, CommandRunStatus, CommandState, RiskLevel, ServerMessage,
     SessionSnapshot, ShellKind, DEFAULT_OWNER,
@@ -586,7 +586,7 @@ impl PtySession {
         }
 
         let submitted_at = Utc::now().to_rfc3339();
-        let decision = evaluate_command(&trimmed);
+        let decision = evaluate_command_in_shell(&trimmed, Some(shell));
         match decision.level {
             RiskLevel::Blocked => {
                 self.audit.log(
