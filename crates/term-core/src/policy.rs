@@ -137,16 +137,19 @@ pub fn evaluate_command(command: &str) -> PolicyDecision {
     }
 
     // Pipe-to-shell needles (`| sh`, `| bash`, ...) are matched against a
-    // quote-masked view: a pipe inside a quoted literal is data, not a
-    // pipeline (e.g. `Select-String -Pattern 'ACP|sh'` is a read-only regex
-    // search, not a pipe into `sh`). Every other needle — credentials in
-    // particular, where a quoted path is still sensitive — is matched
-    // against the full normalized text. Masking is conservative: quoted
-    // strings in executable position (segment start, after `&`/`.`/
-    // `-Command`/dynamic-exec tokens) and `$(...)` subexpressions inside
-    // double quotes are never masked, and any parse uncertainty falls back
-    // to the unmasked text, preserving the original gate.
-    let masked = mask_quoted_literals(&normalized);
+    // narrowly masked view. Masking is NOT generic quote handling: it only
+    // applies when the whole command is provably a pipeline of known
+    // read-only query commands (Select-String, grep, rg, Get-ChildItem,
+    // Get-Content, Get-Date, Get-Process, Format-Table/List/Wide, ls/dir,
+    // cat, head, tail) whose arguments are all known flags or plain /
+    // quoted literal values. Then a quoted pipe is provably data (e.g. the
+    // regex in `Select-String -Pattern 'ACP|sh'`), not a pipeline.
+    // Unknown commands, unknown parameters, compound syntax (`;`, `&&`,
+    // redirection, assignments, script blocks, subexpressions, dynamic
+    // exec) or any parse uncertainty fall back to the unmasked text and
+    // the original gate. Every other needle — credentials in particular,
+    // where a quoted path is still sensitive — always matches full text.
+    let masked = mask_readonly_literal_args(&normalized);
     let pipe_view: &str = masked.as_deref().unwrap_or(&normalized);
 
     for rule in RULES {
@@ -177,207 +180,263 @@ pub fn evaluate_command(command: &str) -> PolicyDecision {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum QuoteKind {
-    Single,
-    Double,
+/// Known read-only query commands and their known literal-argument flags.
+/// Anything not listed here is not masked: unknown commands or parameters
+/// keep the original approval gate, because a quoted string's meaning
+/// depends on the command and shell that consume it.
+fn readonly_command_flags(command: &str) -> Option<&'static [&'static str]> {
+    Some(match command {
+        "select-string" => &[
+            "-pattern",
+            "-path",
+            "-literalpath",
+            "-encoding",
+            "-context",
+            "-include",
+            "-exclude",
+            "-simplematch",
+            "-casesensitive",
+            "-allmatches",
+            "-notmatch",
+            "-quiet",
+            "-list",
+            "-raw",
+        ],
+        "grep" | "rg" => &[
+            "-e",
+            "--regexp",
+            "-i",
+            "-n",
+            "-r",
+            "-l",
+            "-c",
+            "-v",
+            "-w",
+            "-x",
+            "-f",
+            "-s",
+            "-h",
+            "--ignore-case",
+            "--line-number",
+            "--files-with-matches",
+            "--count",
+            "--invert-match",
+            "--word-regexp",
+            "--fixed-strings",
+            "--hidden",
+            "--glob",
+            "-g",
+            "--type",
+            "-t",
+        ],
+        "get-childitem" | "ls" | "dir" => &[
+            "-path",
+            "-literalpath",
+            "-filter",
+            "-include",
+            "-exclude",
+            "-recurse",
+            "-force",
+            "-name",
+            "-file",
+            "-directory",
+            "-depth",
+            "-hidden",
+            "-a",
+            "-l",
+        ],
+        "get-content" | "cat" => &[
+            "-path",
+            "-literalpath",
+            "-encoding",
+            "-totalcount",
+            "-tail",
+            "-head",
+            "-raw",
+            "-n",
+            "-b",
+            "-s",
+        ],
+        "get-date" => &["-format", "-date", "-uformat", "-displayhint"],
+        "get-process" => &["-name", "-id"],
+        "format-table" | "format-list" | "format-wide" => &[
+            "-property",
+            "-autosize",
+            "-wrap",
+            "-groupby",
+            "-hidetableheaders",
+        ],
+        "head" | "tail" => &["-n", "--lines", "-c", "--bytes"],
+        _ => return None,
+    })
 }
 
-#[derive(Clone, Copy)]
-struct Frame {
-    kind: Option<QuoteKind>, // None = $(...) subexpression (executable)
-    mask: bool,              // mask literal contents of this quote frame
-    paren_depth: usize,      // for subexpression frames
+struct Token {
+    start: usize,
+    end: usize,
+    /// Byte span of a quoted literal inside this token, if any.
+    quoted: Option<(usize, usize)>,
+    /// Text before the quote (e.g. `-pattern:`), empty for plain tokens.
+    prefix: String,
 }
 
-/// Replace the contents of quoted literals with `#` (same byte length),
-/// keeping quote delimiters and all unquoted text intact, so pipe needles
-/// only match real pipelines. Returns `None` on any parse uncertainty
-/// (unterminated quote/subexpression, shell-ambiguous escapes); callers
-/// then fall back to the unmasked text.
-///
-/// Shell semantics covered (PowerShell + POSIX, conservatively):
-/// - single quotes: literal, `''` is an escaped quote (PowerShell);
-/// - double quotes: `""` is an escaped quote (PowerShell), `$(...)` is an
-///   executable subexpression and is scanned unmasked (recursively);
-/// - backtick inside double quotes (PowerShell escape vs POSIX command
-///   substitution) and `\"` (POSIX escape vs PowerShell literal backslash)
-///   are ambiguous across shells, so they abort masking entirely;
-/// - a quote in executable position (start of a `;`/`&`/`|`/`(`/`{`
-///   segment, or right after `&`, `.`, `-command`, `-c`, `/c`,
-///   `-encodedcommand`, `iex`, `invoke-expression`, or a shell launcher)
-///   is code, not data, and is not masked;
-/// - if a dynamic-exec token (`iex`, `invoke-expression`,
-///   `-encodedcommand`) appears anywhere as a bare token, nothing is
-///   masked, so ` $x='a|sh'; iex $x` keeps the original gate.
-fn mask_quoted_literals(normalized: &str) -> Option<String> {
-    let has_dynamic_exec = normalized
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
-        .any(|t| matches!(t, "iex" | "invoke-expression" | "-encodedcommand" | "-e"));
-    if has_dynamic_exec {
-        return None;
-    }
-
-    let chars: Vec<(usize, char)> = normalized.char_indices().collect();
-    let mut out: Vec<u8> = normalized.as_bytes().to_vec();
-    let mut stack: Vec<Frame> = Vec::new();
-    let mut i = 0usize; // index into chars
-    while i < chars.len() {
-        let (_, ch) = chars[i];
-        let top = stack.last().copied();
-        match top {
-            Some(Frame {
-                kind: Some(QuoteKind::Single),
-                mask,
-                ..
-            }) => {
-                if ch == '\'' {
-                    // `''` inside a PowerShell single-quoted string is an
-                    // escaped quote; a backslash right before the closing
-                    // quote is shell-ambiguous (POSIX $'..\'' vs literal).
-                    if i > 0 && chars[i - 1].1 == '\\' {
+/// Tokenize one pipeline segment. Returns `None` on compound/dynamic
+/// syntax or parse uncertainty; the caller then keeps the original gate.
+fn tokenize_segment(segment: &str, base: usize) -> Option<Vec<Token>> {
+    let bytes = segment.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut quoted = None;
+        let mut prefix = String::new();
+        while i < bytes.len() && bytes[i] != b' ' {
+            let ch = segment[i..].chars().next()?;
+            if ch == '\'' || ch == '"' {
+                if quoted.is_some() {
+                    return None; // concatenated literals: not proven data
+                }
+                prefix = segment[start..i].to_string();
+                let qstart = i;
+                i += 1;
+                loop {
+                    if i >= bytes.len() {
+                        return None; // unterminated
+                    }
+                    let c = segment[i..].chars().next()?;
+                    // Dynamic content is never proven literal data.
+                    if matches!(c, '$' | '`' | '\\') {
                         return None;
                     }
-                    if chars.get(i + 1).map(|c| c.1) == Some('\'') {
-                        if mask {
-                            mask_char(&mut out, chars[i].0, ch.len_utf8());
-                            mask_char(&mut out, chars[i + 1].0, 1);
-                        }
-                        i += 2;
-                        continue;
-                    }
-                    stack.pop();
-                } else if mask {
-                    mask_char(&mut out, chars[i].0, ch.len_utf8());
-                }
-                i += 1;
-            }
-            Some(Frame {
-                kind: Some(QuoteKind::Double),
-                mask,
-                ..
-            }) => {
-                if ch == '`' {
-                    return None; // PS escape vs POSIX command substitution
-                }
-                if ch == '\\'
-                    && matches!(
-                        chars.get(i + 1).map(|c| c.1),
-                        Some('"') | Some('$') | Some('`')
-                    )
-                {
-                    return None; // ambiguous escape across shells
-                }
-                if ch == '$' && chars.get(i + 1).map(|c| c.1) == Some('(') {
-                    // Executable subexpression: scan unmasked.
-                    stack.push(Frame {
-                        kind: None,
-                        mask: false,
-                        paren_depth: 1,
-                    });
-                    i += 2;
-                    continue;
-                }
-                if ch == '"' {
-                    if chars.get(i + 1).map(|c| c.1) == Some('"') {
-                        if mask {
-                            mask_char(&mut out, chars[i].0, ch.len_utf8());
-                            mask_char(&mut out, chars[i + 1].0, 1);
-                        }
-                        i += 2;
-                        continue;
-                    }
-                    stack.pop();
-                } else if mask {
-                    mask_char(&mut out, chars[i].0, ch.len_utf8());
-                }
-                i += 1;
-            }
-            _ => {
-                // Unquoted, or inside a $(...) subexpression.
-                if let Some(frame) = stack.last_mut() {
-                    if frame.kind.is_none() {
-                        if ch == '(' {
-                            frame.paren_depth += 1;
-                            i += 1;
+                    if c == ch {
+                        // PowerShell '' / "" escaped quote.
+                        if segment[i + 1..].starts_with(ch) {
+                            i += 2;
                             continue;
                         }
-                        if ch == ')' {
-                            frame.paren_depth -= 1;
-                            if frame.paren_depth == 0 {
-                                stack.pop();
-                            }
-                            i += 1;
-                            continue;
-                        }
+                        i += 1;
+                        break;
+                    }
+                    i += c.len_utf8();
+                }
+                quoted = Some((base + qstart, base + i));
+                // Nothing may follow the closing quote in this token.
+                if i < bytes.len() && bytes[i] != b' ' {
+                    return None;
+                }
+                break;
+            }
+            // Shell metacharacters outside quotes: compound/dynamic syntax.
+            if matches!(
+                ch,
+                ';' | '&' | '<' | '>' | '(' | ')' | '{' | '}' | '$' | '`' | '\\'
+            ) {
+                return None;
+            }
+            i += ch.len_utf8();
+        }
+        tokens.push(Token {
+            start: base + start,
+            end: base + i,
+            quoted,
+            prefix,
+        });
+    }
+    Some(tokens)
+}
+
+/// Mask quoted literal argument values, but only for a command that is
+/// provably a pipeline of known read-only query commands with known
+/// parameters. Returns `None` (original gate) for anything else.
+fn mask_readonly_literal_args(normalized: &str) -> Option<String> {
+    // Split into pipeline segments on unquoted `|`; a quoted pipe is the
+    // data we may mask, an unquoted pipe must join read-only segments.
+    let mut segments: Vec<(usize, &str)> = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut seg_start = 0usize;
+    let mut chars = normalized.char_indices().peekable();
+    while let Some((pos, ch)) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    if chars.peek().map(|c| c.1) == Some(q) {
+                        chars.next(); // '' / "" escape
+                    } else {
+                        quote = None;
                     }
                 }
-                if ch == '\'' || ch == '"' {
-                    let executable = quote_in_executable_position(normalized, chars[i].0);
-                    stack.push(Frame {
-                        kind: Some(if ch == '\'' {
-                            QuoteKind::Single
-                        } else {
-                            QuoteKind::Double
-                        }),
-                        mask: !executable,
-                        paren_depth: 0,
-                    });
-                }
-                i += 1;
             }
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                '|' => {
+                    segments.push((seg_start, &normalized[seg_start..pos]));
+                    seg_start = pos + 1;
+                }
+                _ => {}
+            },
         }
     }
-    if stack.is_empty() {
-        // Masking only overwrites bytes with ASCII '#', so UTF-8 validity
-        // and byte offsets are preserved.
+    if quote.is_some() {
+        return None;
+    }
+    segments.push((seg_start, &normalized[seg_start..]));
+
+    let mut out: Vec<u8> = normalized.as_bytes().to_vec();
+    let mut masked_any = false;
+    for (base, segment) in segments {
+        let tokens = tokenize_segment(segment, base)?;
+        let (command, args) = tokens.split_first()?;
+        // Command name itself must be a bare known read-only command.
+        if command.quoted.is_some() {
+            return None;
+        }
+        let flags = readonly_command_flags(&normalized[command.start..command.end])?;
+        for arg in args {
+            let text = &normalized[arg.start..arg.end];
+            if let Some((qs, qe)) = arg.quoted {
+                // Quoted literal must be a positional value or the value
+                // of a known flag (`-pattern:'...'`, `--regexp='...'`).
+                let p = arg.prefix.trim_end_matches([':', '=']);
+                if !(p.is_empty() || flags.contains(&p)) {
+                    return None;
+                }
+                for b in &mut out[qs + 1..qe - 1] {
+                    *b = b'#';
+                }
+                masked_any = true;
+            } else if text.starts_with('-') && text.len() > 1 {
+                // Known flag, optionally with `=value` / `:value` plain
+                // value, or a combined short-flag group (`-in`).
+                let name = text.split(['=', ':']).next().unwrap_or(text);
+                let combined = !name.starts_with("--")
+                    && name.len() > 2
+                    && name[1..]
+                        .chars()
+                        .all(|c| flags.iter().any(|f| f.len() == 2 && f.ends_with(c)));
+                if !flags.contains(&name) && !combined {
+                    return None; // unknown parameter: original gate
+                }
+                if text.contains(['=', ':'])
+                    && text.split(['=', ':']).nth(1).is_some_and(|v| v.is_empty())
+                {
+                    return None;
+                }
+            }
+            // Plain positional tokens (paths, unquoted patterns) need no
+            // masking; metacharacters were already rejected above.
+        }
+    }
+    if masked_any {
         String::from_utf8(out).ok()
     } else {
-        None // unterminated quote/subexpression: keep original gate
+        None
     }
-}
-
-fn mask_char(out: &mut [u8], byte_pos: usize, byte_len: usize) {
-    for b in &mut out[byte_pos..byte_pos + byte_len] {
-        *b = b'#';
-    }
-}
-
-/// True when the quote at `byte_pos` starts a quoted string in executable
-/// position: segment start, or immediately after a call/dot-source/
-/// command-string/dynamic-exec token. Such strings are code, not data.
-fn quote_in_executable_position(normalized: &str, byte_pos: usize) -> bool {
-    let prefix = normalized[..byte_pos].trim_end();
-    if prefix.is_empty() {
-        return true;
-    }
-    if prefix.ends_with([';', '&', '|', '(', '{']) {
-        return true;
-    }
-    let last_token = prefix
-        .rsplit(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | '{'))
-        .next()
-        .unwrap_or("");
-    matches!(
-        last_token,
-        "&" | "."
-            | "-command"
-            | "-c"
-            | "/c"
-            | "-encodedcommand"
-            | "-e"
-            | "iex"
-            | "invoke-expression"
-            | "cmd"
-            | "cmd.exe"
-            | "powershell"
-            | "powershell.exe"
-            | "pwsh"
-            | "pwsh.exe"
-            | "bash"
-            | "sh"
-            | "zsh"
-    )
 }
 
 /// Match a real disk-format invocation (`format D:`, `cmd /c format.com E: /q`)
@@ -556,7 +615,10 @@ mod tests {
             "Select-String -Pattern 'param|powershell' start.ps1",
             "Get-ChildItem | Select-String 'a|powershell'",
             "Select-String -Pattern 'it''s ACP|sh' notes.txt",
-            "Write-Output \"$(Select-String 'a|sh' notes.txt)\"",
+            "Select-String -Pattern:'ACP|sh' -Path notes.txt",
+            "grep -n 'ACP|sh' notes.txt",
+            "rg --regexp='a|powershell' docs",
+            "Get-ChildItem -Recurse | Select-String -Pattern 'x|bash' -SimpleMatch",
         ] {
             assert_eq!(
                 evaluate_command(cmd).level,
@@ -589,6 +651,37 @@ mod tests {
                 evaluate_command(cmd).level,
                 RiskLevel::NeedsApproval,
                 "must keep approval gate: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_command_or_parameter_keeps_original_gate() {
+        // Masking is not generic quote handling: only provably read-only
+        // commands with known parameters get literal masking. Everything
+        // else keeps the original approval gate, quoted or not.
+        for cmd in [
+            // Unknown command: quoted argument semantics unproven.
+            "some-tool 'a|sh'",
+            "Write-Output 'a|sh'",
+            "echo 'a|sh'",
+            // Unknown parameter on a known read-only command.
+            "Select-String -Pattern 'a|sh' -UnknownFlag notes.txt",
+            "Select-String -Command 'a|sh' notes.txt",
+            "grep --unknown-flag 'a|sh' notes.txt",
+            // Compound / dynamic syntax.
+            "Select-String -Pattern 'a|sh' notes.txt; ls",
+            "Select-String -Pattern 'a|sh' notes.txt && ls",
+            "Select-String -Pattern 'a|sh' notes.txt > out.txt",
+            "Write-Output \"$(Select-String 'a|sh' notes.txt)\"",
+            "Select-String -Pattern \"$x|sh\" notes.txt",
+            "Get-ChildItem | some-tool 'a|sh'",
+            "Get-ChildItem | Select-String -Pattern 'a|sh' | sh",
+        ] {
+            assert_eq!(
+                evaluate_command(cmd).level,
+                RiskLevel::NeedsApproval,
+                "unproven literal semantics must keep gate: {cmd}"
             );
         }
     }
