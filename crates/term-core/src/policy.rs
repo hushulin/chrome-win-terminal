@@ -165,9 +165,7 @@ pub fn evaluate_command_in_shell(command: &str, shell: Option<ShellKind>) -> Pol
     let (masked, fallback_reason): (Option<String>, Option<&'static str>) = match shell {
         None => (None, Some("shell_unconfirmed")),
         Some(ShellKind::Cmd) => (None, Some("shell_not_modeled")),
-        Some(_) if !raw_input_is_single_trusted_line(command) => {
-            (None, Some("raw_line_untrusted"))
-        }
+        Some(_) if !raw_input_is_single_trusted_line(command) => (None, Some("raw_line_untrusted")),
         Some(shell) => match mask_readonly_literal_args(command, &normalized, shell) {
             Ok(masked) => (Some(masked), None),
             Err(reason) => (None, Some(reason)),
