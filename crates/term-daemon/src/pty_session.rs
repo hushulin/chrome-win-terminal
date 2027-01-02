@@ -471,7 +471,38 @@ impl PtyResizer for Box<dyn MasterPty + Send> {
     }
 }
 
+// One-way lifetime of an exact session object. A dedicated PTY pins its
+// original anchor at publication. No lookup by name or mutable ownership.
+#[derive(Clone, Default)]
+struct Generation {
+    revoked: Arc<std::sync::RwLock<bool>>,
+    anchor: Option<Arc<std::sync::RwLock<bool>>>,
+}
+
+impl Generation {
+    // Nonblocking because reservation may hold the execution registry lock.
+    // Guards live through the reservation or physical write, never approval.
+    fn acquire(&self) -> Result<impl Sized + '_, String> {
+        let stale = || "Binding generation unavailable".to_string();
+        let anchor = self
+            .anchor
+            .as_ref()
+            .map(|g| g.try_read().map_err(|_| stale()))
+            .transpose()?;
+        let own = self.revoked.try_read().map_err(|_| stale())?;
+        if *own || anchor.as_deref() == Some(&true) {
+            return Err(stale());
+        }
+        Ok((anchor, own))
+    }
+
+    fn invalidate(&self) {
+        *self.revoked.write().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+}
+
 pub struct PtySession {
+    generation: Generation,
     // Immutable once published, including between managed executions.
     dedicated: bool,
     inner: Arc<Mutex<SessionInner>>,
@@ -493,10 +524,22 @@ impl PtySession {
     }
 
     #[cfg(test)]
-    pub(crate) fn dedicate_mock(session: &mut Arc<Self>) {
+    pub(crate) fn dedicate_mock(session: &mut Arc<Self>, anchor: Option<&Arc<Self>>) {
+        Arc::get_mut(session)
+            .expect("unpublished fixture")
+            .generation
+            .anchor = anchor.map(|s| s.generation.revoked.clone());
         Arc::get_mut(session)
             .expect("unpublished fixture")
             .dedicated = true;
+    }
+
+    pub(crate) fn generation_live(&self) -> bool {
+        self.generation.acquire().is_ok()
+    }
+
+    pub(crate) fn revoke_binding(&self) {
+        self.generation.invalidate();
     }
 
     pub fn snapshot(&self) -> SessionSnapshot {
@@ -658,9 +701,10 @@ impl PtySession {
         execution_id: &str,
     ) -> Result<SessionSnapshot, String> {
         let _gate = lock_recover(&self.io_gate, "session.try_bind_managed.gate");
+        let _generation = self.generation.acquire()?;
         let mut guard = lock_recover(&self.inner, "session.try_bind_managed");
         if let Some(owner) = &guard.managed_by {
-            if owner.execution_id != execution_id {
+            if owner.client_id != client_id || owner.execution_id != execution_id {
                 return Err("Session is reserved by another execution.".to_string());
             }
             return Ok(guard.snapshot());
@@ -687,6 +731,9 @@ impl PtySession {
 
     /// Re-validate after approval, immediately before execution.
     pub fn managed_still_valid(&self, client_id: &str, execution_id: &str) -> bool {
+        if !self.generation_live() {
+            return false;
+        }
         let guard = lock_recover(&self.inner, "session.managed_still_valid");
         guard
             .managed_by
@@ -717,8 +764,10 @@ impl PtySession {
         let gate = Arc::clone(&self.io_gate);
         let client_id = client_id.to_string();
         let execution_id = execution_id.to_string();
+        let generation = self.generation.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _gate = lock_recover(&gate, "session.run_prechecked.gate");
+            let _generation = generation.acquire().map_err(PrecheckedError::NotExecuted)?;
             // Total deadline is fixed at request receipt; time spent
             // waiting for io_gate counts. Expired here = no new write.
             if Instant::now() >= deadline {
@@ -1119,6 +1168,7 @@ impl PtySession {
     }
 
     pub fn kill(&self) {
+        self.revoke_binding();
         {
             let mut child = lock_recover(&self.child, "session.kill.child");
             let _ = child.kill();
@@ -1175,6 +1225,9 @@ impl SessionManager {
 
     #[cfg(test)]
     pub(crate) fn insert_for_test(&self, id: String, session: Arc<PtySession>) {
+        if let Some(old) = self.get_for_execution(&id) {
+            old.revoke_binding();
+        }
         lock_recover(&self.sessions, "session_manager.insert_for_test").insert(id, session);
     }
 
@@ -1185,6 +1238,14 @@ impl SessionManager {
         session: &Arc<PtySession>,
         anchor: Option<&Arc<PtySession>>,
     ) -> bool {
+        let Ok(_generation) = session.generation.acquire() else {
+            return false;
+        };
+        match (&session.generation.anchor, anchor) {
+            (None, None) => {}
+            (Some(pin), Some(s)) if Arc::ptr_eq(pin, &s.generation.revoked) => {}
+            _ => return false,
+        }
         let target = session.snapshot();
         let mut map = lock_recover(&self.sessions, "session_manager.publish_dedicated");
         if !session.is_dedicated()
@@ -1224,9 +1285,14 @@ impl SessionManager {
     }
 
     pub fn remove(&self, id: &str) -> bool {
+        let Some(original) = self.get(id) else {
+            return false;
+        };
+        // Wait only on this generation, without holding the map lock.
+        original.revoke_binding();
         let removed = {
             let mut map = lock_recover(&self.sessions, "session_manager.remove");
-            if map.get(id).is_some_and(|s| s.is_dedicated()) {
+            if !map.get(id).is_some_and(|s| Arc::ptr_eq(&original, s)) {
                 return false;
             }
             map.remove(id)
@@ -1319,9 +1385,11 @@ impl SessionManager {
             submit_claim: false,
         }));
 
-        spawn_pty_reader(reader, Arc::clone(&inner), tx.clone());
+        let generation = Generation::default();
+        spawn_pty_reader(reader, Arc::clone(&inner), tx.clone(), generation.clone());
 
         let session = Arc::new(PtySession {
+            generation,
             dedicated: false,
             inner,
             master: Arc::new(Mutex::new(Box::new(pair.master))),
@@ -1331,7 +1399,13 @@ impl SessionManager {
             tx,
             audit: self.audit.clone(),
         });
-        lock_recover(&self.sessions, "session_manager.create").insert(id, Arc::clone(&session));
+        let mut map = lock_recover(&self.sessions, "session_manager.create");
+        if map.contains_key(&id) {
+            drop(map);
+            session.kill();
+            return Err("Session id collision".into());
+        }
+        map.insert(id, Arc::clone(&session));
         Ok(session)
     }
 }
@@ -1340,6 +1414,7 @@ fn spawn_pty_reader(
     mut reader: Box<dyn Read + Send>,
     inner: Arc<Mutex<SessionInner>>,
     tx: broadcast::Sender<ServerMessage>,
+    generation: Generation,
 ) {
     // Stage 1: dedicated blocking reader thread drains ConPTY stdout without
     // acquiring SessionInner, forwarding raw chunks into a bounded sync_channel.
@@ -1356,6 +1431,7 @@ fn spawn_pty_reader(
                 }
             }
         }
+        generation.invalidate();
     });
 
     // Stage 2: coalescer thread processes chunks and flushes pending_out on a
@@ -1719,6 +1795,7 @@ pub(crate) mod tests {
         }));
 
         let session = Arc::new(PtySession {
+            generation: Generation::default(),
             dedicated: false,
             inner,
             master: Arc::new(Mutex::new(Box::new(MockMaster))),
@@ -1942,7 +2019,12 @@ pub(crate) mod tests {
             chunks: vec![b"\x1b[1;66H\x1b[K".to_vec(), b"still-alive\r\n".to_vec()],
             idx: 0,
         });
-        spawn_pty_reader(reader, Arc::clone(&sess.inner), sess.tx.clone());
+        spawn_pty_reader(
+            reader,
+            Arc::clone(&sess.inner),
+            sess.tx.clone(),
+            sess.generation.clone(),
+        );
 
         // Wait until EOF marks the session Exited (proving reader did NOT die on chunk 1).
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -1988,6 +2070,7 @@ pub(crate) mod tests {
             Box::new(ChannelReader(pipe_rx)),
             Arc::clone(&sess.inner),
             sess.tx.clone(),
+            sess.generation.clone(),
         );
 
         let sent_at = Instant::now();
@@ -2051,6 +2134,7 @@ pub(crate) mod tests {
             }),
             Arc::clone(&sess.inner),
             sess.tx.clone(),
+            sess.generation.clone(),
         );
 
         let mut output_frames = 0usize;
@@ -2187,6 +2271,7 @@ pub(crate) mod tests {
             Box::new(SteadyBurstReader(200)),
             Arc::clone(&sess.inner),
             sess.tx.clone(),
+            sess.generation.clone(),
         );
 
         let mut tasks = Vec::new();
@@ -2294,6 +2379,7 @@ pub(crate) mod tests {
             Box::new(SplitChunkReader { chunks, idx: 0 }),
             Arc::clone(&sess.inner),
             sess.tx.clone(),
+            sess.generation.clone(),
         );
 
         let mut streamed_out = String::new();
@@ -2444,6 +2530,7 @@ pub(crate) mod tests {
             Box::new(TimedReader(pipe_rx)),
             Arc::clone(&sess.inner),
             sess.tx.clone(),
+            sess.generation.clone(),
         );
 
         // Wait past initial 250ms window, then send chunk 1 ("first\n") -> emits snapshot v2.
@@ -2598,6 +2685,7 @@ pub(crate) mod tests {
             Box::new(FinishReader(false)),
             Arc::clone(&sess.inner),
             sess.tx.clone(),
+            sess.generation.clone(),
         );
 
         let deadline = Instant::now() + Duration::from_secs(2);

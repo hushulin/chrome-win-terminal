@@ -15,7 +15,7 @@ fn provision(
     );
     let (mut dedicated, written, _) =
         build_mock_session_with_owner(id, Some(&owner), ShellKind::Pwsh, reg.audit.clone());
-    PtySession::dedicate_mock(&mut dedicated);
+    PtySession::dedicate_mock(&mut dedicated, anchor);
     reg.bindings.lock().unwrap().0.push(Slot {
         client: client.into(),
         dedicated,
@@ -265,5 +265,157 @@ fn binding_cannot_move_between_two_granted_sessions_of_one_client() {
         reg.submit("a", crossed, &sessions).unwrap_err().0,
         StatusCode::FORBIDDEN
     );
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+fn bound_request(binding: &Binding, key: &str, command: &str) -> SubmitReq {
+    let mut request = req(key, command);
+    request.session_id = binding.session_id.clone();
+    request.binding_id = Some(binding.binding_id.clone());
+    request
+}
+
+#[tokio::test]
+async fn bound_execution_targets_only_dedicated_session_and_releases() {
+    let (reg, sessions, tmp, _, other) = setup(vec![client("a", "one", &["x"])], None);
+    // The shared gap fixture retains only three events. Keep the complete trace here.
+    let reg = reg.with_test_options(Duration::from_millis(300), 64);
+    let (anchor, original, _) =
+        build_mock_session_with_owner("root", Some("Eric"), ShellKind::Pwsh, reg.audit.clone());
+    sessions.insert_for_test("root".into(), anchor.clone());
+    let sink = provision(&reg, "a", "x", Some(&anchor));
+    let binding = reg.bind("a", attach("Eric"), &sessions).unwrap();
+    let dedicated = sessions.get_for_execution("x").unwrap();
+    let (first, _) = reg
+        .submit(
+            "a",
+            bound_request(&binding, "first", "echo hello"),
+            &sessions,
+        )
+        .unwrap();
+    let id = &first.execution_id;
+    wait_state(&reg, "a", id, ExecutionState::Running).await;
+    assert!(!sink.lock().unwrap().is_empty());
+    dedicated.inject_output_for_test("bound-output\n");
+    dedicated.finish_run_for_test(0);
+    let done = wait_state(&reg, "a", id, ExecutionState::Exited).await;
+    assert_eq!(done.exit_code, Some(0));
+    let (events, gap) = reg.events("a", id, 0).unwrap();
+    assert!(!gap);
+    assert!(events.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert!(events.iter().any(|e| e.kind == "output"
+        && e.detail
+            .as_deref()
+            .is_some_and(|s| s.contains("bound-output"))));
+    assert_eq!(events.last().unwrap().state, ExecutionState::Exited);
+    assert!(reg.events("b", id, 0).is_none());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while dedicated.managed_by().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let (second, _) = reg
+        .submit(
+            "a",
+            bound_request(&binding, "second", "echo next"),
+            &sessions,
+        )
+        .unwrap();
+    wait_state(&reg, "a", &second.execution_id, ExecutionState::Running).await;
+    let before = sink.lock().unwrap().clone();
+    let _ = reg.cancel("a", id, &sessions);
+    assert!(dedicated.interrupt_managed(id).is_err());
+    assert!(!dedicated.release_managed(id));
+    assert_eq!(
+        dedicated.managed_execution_id(),
+        Some(second.execution_id.clone())
+    );
+    assert_eq!(*sink.lock().unwrap(), before);
+    dedicated.finish_run_for_test(0);
+    wait_state(&reg, "a", &second.execution_id, ExecutionState::Exited).await;
+    assert!(original.lock().unwrap().is_empty());
+    assert!(other.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[tokio::test]
+async fn approval_cannot_revive_stale_binding() {
+    for action in ["exit", "delete", "replace", "revoke", "dedicated-exit"] {
+        let (mut reg, sessions, tmp, _, _) = setup(vec![client("a", "one", &["x"])], None);
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        reg.audit = reg.audit.clone().with_test_approval(0, true);
+        reg.audit.approval_barrier = Some(barrier.clone());
+        let make_anchor = || {
+            build_mock_session_with_owner("root", Some("Eric"), ShellKind::Pwsh, reg.audit.clone())
+                .0
+        };
+        let anchor = make_anchor();
+        sessions.insert_for_test("root".into(), anchor.clone());
+        let sink = provision(&reg, "a", "x", Some(&anchor));
+        let binding = reg.bind("a", attach("Eric"), &sessions).unwrap();
+        let dedicated = sessions.get_for_execution("x").unwrap();
+        let (view, _) = reg
+            .submit(
+                "a",
+                bound_request(&binding, "key", "git push origin main"),
+                &sessions,
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+            .await
+            .unwrap();
+        assert_eq!(
+            reg.get("a", &view.execution_id).unwrap().state,
+            ExecutionState::AwaitingApproval
+        );
+        match action {
+            "exit" => anchor.kill(),
+            "delete" => assert!(sessions.remove("root")),
+            "replace" => sessions.insert_for_test("root".into(), make_anchor()),
+            "revoke" => dedicated.revoke_binding(),
+            _ => dedicated.kill(),
+        }
+        barrier.wait().await;
+        wait_state(&reg, "a", &view.execution_id, ExecutionState::Failed).await;
+        assert!(reg.bind("a", resume(&binding), &sessions).is_err());
+        assert!(reg
+            .submit(
+                "a",
+                bound_request(&binding, "key", "git push origin main"),
+                &sessions
+            )
+            .is_err());
+        assert!(sink.lock().unwrap().is_empty(), "{action}");
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+}
+
+#[tokio::test]
+async fn invalidation_between_reservation_and_write_refuses_dispatch() {
+    let (reg, sessions, tmp, _, _) = setup(vec![client("a", "one", &["x"])], None);
+    let anchor =
+        build_mock_session_with_owner("root", Some("Eric"), ShellKind::Pwsh, reg.audit.clone()).0;
+    sessions.insert_for_test("root".into(), anchor.clone());
+    let sink = provision(&reg, "a", "x", Some(&anchor));
+    reg.bind("a", attach("Eric"), &sessions).unwrap();
+    let dedicated = sessions.get_for_execution("x").unwrap();
+    dedicated.try_bind_managed("a", "old").unwrap();
+    assert!(dedicated.managed_still_valid("a", "old"));
+    assert!(sessions.remove("root"));
+    let result = dedicated
+        .run_command_prechecked(
+            "echo late".into(),
+            "executions:a".into(),
+            "a",
+            "old",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+    assert!(matches!(result, Err(PrecheckedError::NotExecuted(_))));
+    assert!(dedicated.release_managed("old"));
+    assert!(dedicated.try_bind_managed("a", "next").is_err());
+    assert!(sink.lock().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(tmp);
 }
