@@ -8,7 +8,7 @@
 //! cancelled/expired approval never executes.
 
 use crate::approval::AuditLogger;
-use crate::pty_session::{PtySession, SessionManager};
+use crate::pty_session::{PrecheckedError, PtySession, SessionManager};
 use axum::http::{HeaderMap, StatusCode};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,9 @@ use term_core::policy::evaluate_command_in_shell;
 use term_core::RiskLevel;
 
 pub const MAX_COMMAND_BYTES: usize = 8192;
+const DEFAULT_JOURNAL_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_REGISTRY_EXECUTIONS: usize = 1024;
+const JOURNAL_BOUND: &str = "executions journal exceeds bound";
 const MAX_DETAIL_CHARS: usize = 512;
 const MAX_OUTPUT_CHARS: usize = 8192;
 
@@ -86,8 +89,13 @@ pub struct ExecutionView {
     pub rule: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// Set when a state could not be durably committed; the published
+    /// state then remains the last persisted one and the service is
+    /// stopped for new work rather than silently losing the fact.
+    pub journal_error: Option<String>,
 }
 
+#[derive(Clone)]
 struct Execution {
     id: String,
     client_id: String,
@@ -106,6 +114,7 @@ struct Execution {
     deadline_exceeded: bool,
     submit_claimed: bool,
     recovered_gap: bool,
+    journal_error: Option<String>,
 }
 
 impl Execution {
@@ -120,6 +129,7 @@ impl Execution {
             rule: self.rule.clone(),
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
+            journal_error: self.journal_error.clone(),
         }
     }
 }
@@ -140,6 +150,26 @@ pub struct SubmitReq {
 struct Inner {
     executions: HashMap<String, Execution>,
     idempotency: HashMap<(String, String), String>,
+    /// Next journal commit sequence. Every published state carries a
+    /// strictly increasing sequence, assigned and appended under the
+    /// registry lock: one sequential commit point, no out-of-order
+    /// snapshots.
+    next_commit_seq: u64,
+    /// Once set, the journal is not a trustworthy fact source: new
+    /// submissions and state publication stop explicitly (503 /
+    /// unpublished) instead of treating a bad ledger as empty.
+    journal_error: Option<String>,
+}
+
+impl Inner {
+    fn new() -> Self {
+        Self {
+            executions: HashMap::new(),
+            idempotency: HashMap::new(),
+            next_commit_seq: 1,
+            journal_error: None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -150,6 +180,7 @@ pub struct ExecutionRegistry {
     journal_path: Option<PathBuf>,
     cancel_grace: Duration,
     event_cap: usize,
+    journal_max_bytes: u64,
 }
 
 fn payload_hash(parts: &[&str]) -> String {
@@ -255,14 +286,12 @@ impl ExecutionRegistry {
     pub fn disabled(audit: AuditLogger) -> Self {
         Self {
             clients: Arc::new(Vec::new()),
-            inner: Arc::new(Mutex::new(Inner {
-                executions: HashMap::new(),
-                idempotency: HashMap::new(),
-            })),
+            inner: Arc::new(Mutex::new(Inner::new())),
             audit,
             journal_path: None,
             cancel_grace: Duration::from_secs(5),
             event_cap: 256,
+            journal_max_bytes: DEFAULT_JOURNAL_MAX_BYTES,
         }
     }
 
@@ -276,15 +305,19 @@ impl ExecutionRegistry {
     ) -> Self {
         let reg = Self {
             clients: Arc::new(clients),
-            inner: Arc::new(Mutex::new(Inner {
-                executions: HashMap::new(),
-                idempotency: HashMap::new(),
-            })),
+            inner: Arc::new(Mutex::new(Inner::new())),
             audit,
             journal_path,
             cancel_grace: Duration::from_secs(5),
             event_cap: 256,
+            journal_max_bytes: DEFAULT_JOURNAL_MAX_BYTES,
         };
+        if reg.journal_path.is_none() && !reg.clients.is_empty() {
+            // The journal is the execution fact source; an enabled
+            // interface without one must not execute from memory only.
+            reg.inner.lock().unwrap().journal_error =
+                Some("executions journal is required when clients are provisioned".into());
+        }
         reg.load_journal();
         reg
     }
@@ -294,6 +327,18 @@ impl ExecutionRegistry {
         self.cancel_grace = grace;
         self.event_cap = event_cap;
         self
+    }
+
+    #[cfg(test)]
+    fn with_journal_max_bytes(mut self, max: u64) -> Self {
+        self.journal_max_bytes = max;
+        self
+    }
+
+    /// Registry-level journal health for provisioning/health wiring.
+    #[allow(dead_code)]
+    pub fn journal_error(&self) -> Option<String> {
+        self.inner.lock().unwrap().journal_error.clone()
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -317,8 +362,9 @@ impl ExecutionRegistry {
         self.clients.iter().find(|c| c.client_id == client_id)
     }
 
-    fn journal_append(&self, exec: &Execution) -> Result<(), String> {
-        let rec = serde_json::json!({
+    fn record_json(exec: &Execution, commit_seq: u64) -> serde_json::Value {
+        serde_json::json!({
+            "commit_seq": commit_seq,
             "execution_id": exec.id,
             "client_id": exec.client_id,
             "session_id": exec.session_id,
@@ -328,23 +374,29 @@ impl ExecutionRegistry {
             "state": exec.state,
             "exit_code": exec.exit_code,
             "rule": exec.rule,
+            "cancel_requested": exec.cancel_requested,
             "created_at": exec.created_at,
             "updated_at": exec.updated_at,
             "next_seq": exec.next_seq,
             "events": exec.events.iter().collect::<Vec<_>>(),
-        });
-        self.audit.log_execution(&rec);
+        })
+    }
+
+    /// Append one record and sync it. Caller holds the registry lock, so
+    /// appends are strictly ordered by commit sequence.
+    fn append_record(&self, exec: &Execution, commit_seq: u64) -> Result<(), String> {
         let Some(path) = &self.journal_path else {
-            return Ok(());
+            return Err("executions journal is not configured".into());
         };
-        // Bounded journal: refuse unbounded growth; caller treats failure
-        // as not-persisted and must not execute / must surface unknown.
+        let line = serde_json::to_string(&Self::record_json(exec, commit_seq))
+            .map_err(|e| e.to_string())?;
         if let Ok(meta) = std::fs::metadata(path) {
-            if meta.len() > 8 * 1024 * 1024 {
-                return Err("executions journal exceeds bound".into());
+            if meta.len() + line.len() as u64 + 1 > self.journal_max_bytes {
+                return Err(JOURNAL_BOUND.into());
             }
+        } else if line.len() as u64 + 1 > self.journal_max_bytes {
+            return Err(JOURNAL_BOUND.into());
         }
-        let line = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
             .create(true)
@@ -359,99 +411,249 @@ impl ExecutionRegistry {
         Ok(())
     }
 
-    #[allow(dead_code)]
+    /// Rewrite the journal as the latest snapshot per execution
+    /// (including `candidate`), atomically via temp file + rename.
+    /// Keeps capacity sustainable without dropping idempotency facts;
+    /// if even the compacted ledger exceeds the bound, the caller
+    /// stops the service explicitly.
+    fn compact_journal(&self, inner: &mut Inner, candidate: &Execution) -> Result<(), String> {
+        let Some(path) = &self.journal_path else {
+            return Err("executions journal is not configured".into());
+        };
+        let mut snapshots: Vec<Execution> = inner.executions.values().cloned().collect();
+        match snapshots.iter_mut().find(|e| e.id == candidate.id) {
+            Some(slot) => *slot = candidate.clone(),
+            None => snapshots.push(candidate.clone()),
+        }
+        snapshots.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut seq = inner.next_commit_seq;
+        let mut body = String::new();
+        for exec in &snapshots {
+            body.push_str(
+                &serde_json::to_string(&Self::record_json(exec, seq)).map_err(|e| e.to_string())?,
+            );
+            body.push('\n');
+            seq += 1;
+        }
+        if body.len() as u64 > self.journal_max_bytes {
+            return Err(format!(
+                "compacted executions journal ({} bytes) exceeds bound {}; service stopped",
+                body.len(),
+                self.journal_max_bytes
+            ));
+        }
+        let tmp = path.with_extension("compact.tmp");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)
+                .map_err(|e| format!("journal compaction create failed: {e}"))?;
+            f.write_all(body.as_bytes())
+                .map_err(|e| format!("journal compaction write failed: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("journal compaction sync failed: {e}"))?;
+        }
+        std::fs::rename(&tmp, path)
+            .map_err(|e| format!("journal compaction rename failed: {e}"))?;
+        inner.next_commit_seq = seq;
+        Ok(())
+    }
+
+    /// The single sequential commit point. `candidate` is persisted
+    /// (append + sync, or compaction) while the registry lock is held;
+    /// only on success may the caller publish it in memory. On failure
+    /// the journal is marked untrustworthy and nothing is published:
+    /// a terminal state a client observed is therefore always durable,
+    /// and a lost commit recovers as outcome_unknown, never replayed.
+    fn commit_candidate(&self, inner: &mut Inner, candidate: &Execution) -> Result<(), String> {
+        if let Some(err) = &inner.journal_error {
+            return Err(format!("executions journal unavailable: {err}"));
+        }
+        let seq = inner.next_commit_seq;
+        match self.append_record(candidate, seq) {
+            Ok(()) => inner.next_commit_seq += 1,
+            Err(e) if e == JOURNAL_BOUND => {
+                if let Err(e) = self.compact_journal(inner, candidate) {
+                    inner.journal_error = Some(e.clone());
+                    return Err(e);
+                }
+            }
+            Err(e) => {
+                inner.journal_error = Some(e.clone());
+                return Err(e);
+            }
+        }
+        self.audit
+            .log_execution(&Self::record_json(candidate, inner.next_commit_seq - 1));
+        Ok(())
+    }
+
     fn load_journal(&self) {
         let Some(path) = &self.journal_path else {
             return;
         };
-        let Ok(content) = std::fs::read_to_string(path) else {
-            return;
-        };
-        let mut recovered: Vec<Execution> = Vec::new();
-        {
-            let mut inner = self.inner.lock().unwrap();
-            let lines: Vec<&str> = content.lines().collect();
-            let start = lines.len().saturating_sub(10_000);
-            let mut corrupt = start > 0;
-            for line in &lines[start..] {
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                    corrupt = true;
-                    continue;
-                };
-                let (Some(id), Some(client), Some(session), Some(key), Some(hash)) = (
-                    v["execution_id"].as_str(),
-                    v["client_id"].as_str(),
-                    v["session_id"].as_str(),
-                    v["idempotency_key"].as_str(),
-                    v["payload_hash"].as_str(),
-                ) else {
-                    continue;
-                };
-                let state: ExecutionState =
-                    serde_json::from_value(v["state"].clone()).unwrap_or(ExecutionState::Failed);
-                let exec = inner
-                    .executions
-                    .entry(id.to_string())
-                    .or_insert_with(|| Execution {
-                        id: id.to_string(),
-                        client_id: client.to_string(),
-                        session_id: session.to_string(),
-                        idempotency_key: key.to_string(),
-                        payload_hash: hash.to_string(),
-                        turn_ref: None,
-                        state,
-                        exit_code: None,
-                        rule: None,
-                        created_at: v["created_at"].as_str().unwrap_or_default().to_string(),
-                        updated_at: v["updated_at"].as_str().unwrap_or_default().to_string(),
-                        events: VecDeque::new(),
-                        next_seq: 1,
-                        cancel_requested: false,
-                        deadline_exceeded: false,
-                        submit_claimed: false,
-                        recovered_gap: false,
-                    });
-                exec.state = state;
-                exec.exit_code = v["exit_code"].as_i64().map(|c| c as i32);
-                exec.rule = v["rule"].as_str().map(str::to_string);
-                exec.updated_at = v["updated_at"].as_str().unwrap_or_default().to_string();
-                exec.turn_ref = v["turn_ref"].as_str().map(str::to_string);
-                if let Ok(events) =
-                    serde_json::from_value::<Vec<ExecutionEvent>>(v["events"].clone())
-                {
-                    exec.events = events.into_iter().collect();
-                    while exec.events.len() > self.event_cap {
-                        exec.events.pop_front();
-                    }
-                }
-                if let Some(ns) = v["next_seq"].as_u64() {
-                    exec.next_seq = ns.max(exec.events.back().map(|e| e.seq + 1).unwrap_or(1));
-                } else if !exec.events.is_empty() {
-                    exec.next_seq = exec.events.back().map(|e| e.seq + 1).unwrap_or(1);
-                }
-                inner
-                    .idempotency
-                    .insert((client.to_string(), key.to_string()), id.to_string());
+        let content = match std::fs::read_to_string(path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                // A ledger that cannot be read is not an empty ledger:
+                // stop the service rather than risk re-execution.
+                self.inner.lock().unwrap().journal_error =
+                    Some(format!("executions journal read failed: {e}"));
+                return;
             }
-            // Restart: non-terminal executions are outcome_unknown and are
-            // never replayed; idempotency still returns the original.
-            for exec in inner.executions.values_mut() {
-                if corrupt || exec.events.is_empty() {
-                    exec.recovered_gap = true;
+        };
+        let mut inner = self.inner.lock().unwrap();
+        if inner.journal_error.is_some() {
+            return;
+        }
+        let mut last_commit_seq = 0u64;
+        let mut corrupt: Option<String> = None;
+        for line in content.lines() {
+            if line.trim().is_empty() {
+                corrupt = Some("blank journal record".into());
+                break;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                corrupt = Some("unparseable journal record".into());
+                break;
+            };
+            let (Some(commit_seq), Some(id), Some(client), Some(session), Some(key), Some(hash)) = (
+                v["commit_seq"].as_u64(),
+                v["execution_id"].as_str(),
+                v["client_id"].as_str(),
+                v["session_id"].as_str(),
+                v["idempotency_key"].as_str(),
+                v["payload_hash"].as_str(),
+            ) else {
+                corrupt = Some("journal record missing identity fields".into());
+                break;
+            };
+            if commit_seq <= last_commit_seq {
+                corrupt = Some("journal commit sequence out of order".into());
+                break;
+            }
+            last_commit_seq = commit_seq;
+            let Ok(state) = serde_json::from_value::<ExecutionState>(v["state"].clone()) else {
+                corrupt = Some("journal record has unknown state".into());
+                break;
+            };
+            if let Some(prev) = inner.executions.get(id) {
+                if prev.state.is_terminal() {
+                    corrupt = Some("journal record after terminal state".into());
+                    break;
                 }
-                if !exec.state.is_terminal() {
-                    exec.state = ExecutionState::OutcomeUnknown;
-                    exec.updated_at = Utc::now().to_rfc3339();
-                    push_event(exec, self.event_cap, "recovered_outcome_unknown", None);
-                    recovered.push(clone_execution_meta(exec));
+                if prev.client_id != client
+                    || prev.session_id != session
+                    || prev.idempotency_key != key
+                    || prev.payload_hash != hash
+                {
+                    corrupt = Some("journal identity changed for execution".into());
+                    break;
                 }
+            }
+            let events: Vec<ExecutionEvent> =
+                serde_json::from_value(v["events"].clone()).unwrap_or_default();
+            if events.windows(2).any(|w| w[0].seq >= w[1].seq) {
+                corrupt = Some("journal event sequence out of order".into());
+                break;
+            }
+            let next_seq = v["next_seq"].as_u64().unwrap_or(0);
+            if next_seq <= events.last().map(|e| e.seq).unwrap_or(0) {
+                corrupt = Some("journal next_seq does not advance events".into());
+                break;
+            }
+            let mut exec = Execution {
+                id: id.to_string(),
+                client_id: client.to_string(),
+                session_id: session.to_string(),
+                idempotency_key: key.to_string(),
+                payload_hash: hash.to_string(),
+                turn_ref: v["turn_ref"].as_str().map(str::to_string),
+                state,
+                exit_code: v["exit_code"].as_i64().map(|c| c as i32),
+                rule: v["rule"].as_str().map(str::to_string),
+                created_at: v["created_at"].as_str().unwrap_or_default().to_string(),
+                updated_at: v["updated_at"].as_str().unwrap_or_default().to_string(),
+                events: events.into_iter().collect(),
+                next_seq,
+                cancel_requested: v["cancel_requested"].as_bool().unwrap_or(false),
+                deadline_exceeded: false,
+                submit_claimed: false,
+                recovered_gap: false,
+                journal_error: None,
+            };
+            while exec.events.len() > self.event_cap {
+                exec.events.pop_front();
+                exec.recovered_gap = true;
+            }
+            if exec.events.is_empty() {
+                exec.recovered_gap = true;
+            }
+            inner
+                .idempotency
+                .insert((client.to_string(), key.to_string()), id.to_string());
+            inner.executions.insert(id.to_string(), exec);
+            if inner.executions.len() > MAX_REGISTRY_EXECUTIONS {
+                corrupt = Some("recovered executions exceed registry bound".into());
+                break;
             }
         }
-        for exec in &recovered {
-            let _ = self.journal_append(exec);
+        inner.next_commit_seq = last_commit_seq + 1;
+        if let Some(err) = corrupt {
+            // Keep whatever was recovered as evidence, mark the gap, and
+            // stop: never treat a bad ledger as empty and re-run work.
+            inner.journal_error = Some(err.clone());
+            for exec in inner.executions.values_mut() {
+                exec.recovered_gap = true;
+                exec.journal_error = Some(err.clone());
+                if !exec.state.is_terminal() {
+                    exec.state = ExecutionState::OutcomeUnknown;
+                }
+            }
+            return;
+        }
+        // Restart: non-terminal executions are outcome_unknown and are
+        // never replayed; persist that verdict through the same commit
+        // point before publishing it.
+        let pending: Vec<String> = inner
+            .executions
+            .values()
+            .filter(|e| !e.state.is_terminal())
+            .map(|e| e.id.clone())
+            .collect();
+        for id in pending {
+            let mut candidate = inner.executions[&id].clone();
+            candidate.state = ExecutionState::OutcomeUnknown;
+            candidate.updated_at = Utc::now().to_rfc3339();
+            push_event(
+                &mut candidate,
+                self.event_cap,
+                "recovered_outcome_unknown",
+                None,
+            );
+            match self.commit_candidate(&mut inner, &candidate) {
+                Ok(()) => {
+                    inner.executions.insert(id, candidate);
+                }
+                Err(e) => {
+                    if let Some(exec) = inner.executions.get_mut(&id) {
+                        exec.state = ExecutionState::OutcomeUnknown;
+                        exec.recovered_gap = true;
+                        exec.journal_error = Some(e);
+                    }
+                }
+            }
         }
     }
 
+    /// Publish a state transition only after it is durably committed.
+    /// Returns false when the transition was not published (already
+    /// terminal, or journal commit failed): callers must not act as if
+    /// the new state happened, and must not execute on its basis.
     fn transition(
         &self,
         id: &str,
@@ -460,41 +662,36 @@ impl ExecutionRegistry {
         rule: Option<String>,
         detail: Option<String>,
     ) -> bool {
-        let snapshot = {
-            let mut inner = self.inner.lock().unwrap();
-            let Some(exec) = inner.executions.get_mut(id) else {
-                return false;
-            };
-            if exec.state.is_terminal() {
-                return false; // terminal written exactly once
-            }
-            exec.state = state;
-            if exit_code.is_some() {
-                exec.exit_code = exit_code;
-            }
-            if rule.is_some() {
-                exec.rule = rule;
-            }
-            exec.updated_at = Utc::now().to_rfc3339();
-            push_event(
-                exec,
-                self.event_cap,
-                "state",
-                detail.map(|d| bounded(&d, MAX_DETAIL_CHARS)),
-            );
-            clone_execution_meta(exec)
+        let mut inner = self.inner.lock().unwrap();
+        let Some(exec) = inner.executions.get(id) else {
+            return false;
         };
-        match self.journal_append(&snapshot) {
-            Ok(()) => true,
+        if exec.state.is_terminal() {
+            return false; // terminal published exactly once
+        }
+        let mut candidate = exec.clone();
+        candidate.state = state;
+        if exit_code.is_some() {
+            candidate.exit_code = exit_code;
+        }
+        if rule.is_some() {
+            candidate.rule = rule;
+        }
+        candidate.updated_at = Utc::now().to_rfc3339();
+        push_event(
+            &mut candidate,
+            self.event_cap,
+            "state",
+            detail.map(|d| bounded(&d, MAX_DETAIL_CHARS)),
+        );
+        match self.commit_candidate(&mut inner, &candidate) {
+            Ok(()) => {
+                inner.executions.insert(id.to_string(), candidate);
+                true
+            }
             Err(e) => {
-                let mut inner = self.inner.lock().unwrap();
                 if let Some(exec) = inner.executions.get_mut(id) {
-                    push_event(
-                        exec,
-                        self.event_cap,
-                        "journal_error",
-                        Some(bounded(&e, MAX_DETAIL_CHARS)),
-                    );
+                    exec.journal_error = Some(e);
                 }
                 false
             }
@@ -503,14 +700,27 @@ impl ExecutionRegistry {
 
     fn push_detail_event(&self, id: &str, kind: &str, detail: String) {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(exec) = inner.executions.get_mut(id) {
-            if !exec.state.is_terminal() || kind == "output" {
-                push_event(
-                    exec,
-                    self.event_cap,
-                    kind,
-                    Some(bounded(&detail, MAX_OUTPUT_CHARS)),
-                );
+        let Some(exec) = inner.executions.get(id) else {
+            return;
+        };
+        if exec.state.is_terminal() && kind != "output" {
+            return;
+        }
+        let mut candidate = exec.clone();
+        push_event(
+            &mut candidate,
+            self.event_cap,
+            kind,
+            Some(bounded(&detail, MAX_OUTPUT_CHARS)),
+        );
+        match self.commit_candidate(&mut inner, &candidate) {
+            Ok(()) => {
+                inner.executions.insert(id.to_string(), candidate);
+            }
+            Err(e) => {
+                if let Some(exec) = inner.executions.get_mut(id) {
+                    exec.journal_error = Some(e);
+                }
             }
         }
     }
@@ -539,51 +749,6 @@ impl ExecutionRegistry {
         if req.idempotency_key.is_empty() || req.idempotency_key.len() > 128 {
             return Err((StatusCode::BAD_REQUEST, "invalid idempotency_key".into()));
         }
-        let timeout_secs = req.timeout_secs.unwrap_or(300).clamp(1, 3600);
-        let approval_expiry_secs = req.approval_expiry_secs.unwrap_or(300).clamp(1, 3600);
-        let hash = payload_hash(&[
-            client_id,
-            &req.session_id,
-            &req.command,
-            req.turn_ref.as_deref().unwrap_or(""),
-            &timeout_secs.to_string(),
-            &approval_expiry_secs.to_string(),
-        ]);
-
-        // Idempotency first: replay returns the original, never re-executes.
-        {
-            let inner = self.inner.lock().unwrap();
-            if let Some(existing_id) = inner
-                .idempotency
-                .get(&(client_id.to_string(), req.idempotency_key.clone()))
-            {
-                let exec = &inner.executions[existing_id];
-                if exec.payload_hash != hash {
-                    return Err((
-                        StatusCode::CONFLICT,
-                        "idempotency_key already used with a different payload".into(),
-                    ));
-                }
-                return Ok((exec.view(), false));
-            }
-            if inner.executions.len() >= 1024 {
-                return Err((
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "executions registry bound reached".into(),
-                ));
-            }
-            if inner
-                .executions
-                .values()
-                .any(|e| e.session_id == req.session_id && !e.state.is_terminal())
-            {
-                return Err((
-                    StatusCode::CONFLICT,
-                    "session has an active execution".into(),
-                ));
-            }
-        }
-
         let grant = self
             .grant(client_id)
             .ok_or((StatusCode::UNAUTHORIZED, "unknown client".into()))?;
@@ -596,76 +761,114 @@ impl ExecutionRegistry {
         let session = sessions
             .get(&req.session_id)
             .ok_or((StatusCode::NOT_FOUND, "session not found".into()))?;
-        // Atomic bind+reserve at the session layer.
-        session
-            .try_bind_managed(client_id)
-            .map_err(|e| (StatusCode::CONFLICT, e))?;
+        let timeout_secs = req.timeout_secs.unwrap_or(300).clamp(1, 3600);
+        let approval_expiry_secs = req.approval_expiry_secs.unwrap_or(300).clamp(1, 3600);
+        let hash = payload_hash(&[
+            client_id,
+            &req.session_id,
+            &req.command,
+            req.turn_ref.as_deref().unwrap_or(""),
+            &timeout_secs.to_string(),
+            &approval_expiry_secs.to_string(),
+        ]);
 
-        let now = Utc::now().to_rfc3339();
-        let exec = Execution {
-            id: uuid::Uuid::new_v4().simple().to_string(),
-            client_id: client_id.to_string(),
-            session_id: req.session_id.clone(),
-            idempotency_key: req.idempotency_key.clone(),
-            payload_hash: hash,
-            turn_ref: req.turn_ref.clone(),
-            state: ExecutionState::Submitted,
-            exit_code: None,
-            rule: None,
-            created_at: now.clone(),
-            updated_at: now,
-            events: VecDeque::new(),
-            next_seq: 1,
-            cancel_requested: false,
-            deadline_exceeded: false,
-            submit_claimed: false,
-            recovered_gap: false,
-        };
-        let mut exec = exec;
-        push_event(&mut exec, self.event_cap, "submitted", None);
-        let view = exec.view();
-        let id = exec.id.clone();
-        {
+        // One critical section for the whole reservation: idempotency,
+        // session ownership (bound to this execution id), and the
+        // durable Submitted commit. Concurrent same-key submits
+        // serialize here and replay the original; concurrent
+        // same-session submits get exactly one winner. Nothing is
+        // published or executed before the commit succeeds.
+        let (view, id) = {
             let mut inner = self.inner.lock().unwrap();
-            // Re-check under lock: a concurrent submit may have won.
             if let Some(existing_id) = inner
                 .idempotency
                 .get(&(client_id.to_string(), req.idempotency_key.clone()))
+                .cloned()
             {
-                let existing = &inner.executions[existing_id];
-                if existing.payload_hash != exec.payload_hash {
+                let exec = &inner.executions[&existing_id];
+                if exec.payload_hash != hash {
                     return Err((
                         StatusCode::CONFLICT,
                         "idempotency_key already used with a different payload".into(),
                     ));
                 }
-                return Ok((existing.view(), false));
+                return Ok((exec.view(), false));
             }
-            inner.idempotency.insert(
-                (client_id.to_string(), req.idempotency_key.clone()),
-                id.clone(),
-            );
-            inner.executions.insert(id.clone(), exec);
-        }
-        // Reliable persistence gate: if the submitted record cannot be
-        // durably journaled, do not execute and do not keep idempotency.
-        let snapshot = {
-            let inner = self.inner.lock().unwrap();
-            inner.executions.get(&id).map(clone_execution_meta)
-        };
-        if let Some(snapshot) = snapshot {
-            if let Err(e) = self.journal_append(&snapshot) {
-                let mut inner = self.inner.lock().unwrap();
-                inner.executions.remove(&id);
-                inner
-                    .idempotency
-                    .remove(&(client_id.to_string(), req.idempotency_key.clone()));
+            if let Some(err) = &inner.journal_error {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("executions journal unavailable, not executed: {err}"),
+                ));
+            }
+            if inner.executions.len() >= MAX_REGISTRY_EXECUTIONS {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "executions registry bound reached; service stopped for new work".into(),
+                ));
+            }
+            if inner
+                .executions
+                .values()
+                .any(|e| e.session_id == req.session_id && !e.state.is_terminal())
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "session has an active execution".into(),
+                ));
+            }
+            // A previous execution that already reached a published
+            // terminal state may still hold the session binding until
+            // its drive task releases it; release exactly that binding.
+            if let Some(prev) = session.managed_execution_id() {
+                let prev_terminal = inner
+                    .executions
+                    .get(&prev)
+                    .is_some_and(|e| e.state.is_terminal());
+                if prev_terminal {
+                    session.release_managed(&prev);
+                }
+            }
+            let now = Utc::now().to_rfc3339();
+            let mut exec = Execution {
+                id: uuid::Uuid::new_v4().simple().to_string(),
+                client_id: client_id.to_string(),
+                session_id: req.session_id.clone(),
+                idempotency_key: req.idempotency_key.clone(),
+                payload_hash: hash,
+                turn_ref: req.turn_ref.clone(),
+                state: ExecutionState::Submitted,
+                exit_code: None,
+                rule: None,
+                created_at: now.clone(),
+                updated_at: now,
+                events: VecDeque::new(),
+                next_seq: 1,
+                cancel_requested: false,
+                deadline_exceeded: false,
+                submit_claimed: false,
+                recovered_gap: false,
+                journal_error: None,
+            };
+            push_event(&mut exec, self.event_cap, "submitted", None);
+            session
+                .try_bind_managed(client_id, &exec.id)
+                .map_err(|e| (StatusCode::CONFLICT, e))?;
+            if let Err(e) = self.commit_candidate(&mut inner, &exec) {
+                session.release_managed(&exec.id);
                 return Err((
                     StatusCode::SERVICE_UNAVAILABLE,
                     format!("execution not persisted, not executed: {e}"),
                 ));
             }
-        }
+            let view = exec.view();
+            let id = exec.id.clone();
+            inner.idempotency.insert(
+                (client_id.to_string(), req.idempotency_key.clone()),
+                id.clone(),
+            );
+            inner.executions.insert(id.clone(), exec);
+            (view, id)
+        };
         let reg = self.clone();
         let command = req.command.clone();
         tokio::spawn(async move {
@@ -683,6 +886,33 @@ impl ExecutionRegistry {
         timeout_secs: u64,
         approval_expiry_secs: u64,
     ) {
+        self.drive_inner(&id, &session, command, timeout_secs, approval_expiry_secs)
+            .await;
+        // Release session ownership only at a published terminal state.
+        // If the terminal commit failed, the execution stays
+        // non-terminal with journal_error and the session stays frozen
+        // under this execution rather than being handed on silently.
+        let terminal = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .executions
+                .get(&id)
+                .is_some_and(|e| e.state.is_terminal())
+        };
+        if terminal {
+            session.release_managed(&id);
+        }
+    }
+
+    async fn drive_inner(
+        &self,
+        id: &str,
+        session: &Arc<PtySession>,
+        command: String,
+        timeout_secs: u64,
+        approval_expiry_secs: u64,
+    ) {
+        let id = id.to_string();
         let snap = session.snapshot();
         let (client_id, session_id) = {
             let inner = self.inner.lock().unwrap();
@@ -804,7 +1034,7 @@ impl ExecutionRegistry {
             }
             exec.submit_claimed = true;
         }
-        if !session.managed_still_valid(&client_id) {
+        if !session.managed_still_valid(&client_id, &id) {
             self.transition(
                 &id,
                 ExecutionState::Failed,
@@ -816,23 +1046,30 @@ impl ExecutionRegistry {
         }
 
         if !self.transition(&id, ExecutionState::Running, None, rule.clone(), None) {
-            // Running record not durable: never write to PTY.
-            self.transition(
-                &id,
-                ExecutionState::OutcomeUnknown,
-                None,
-                rule,
-                Some("running state not persisted; not executed".into()),
-            );
+            // Running was not durably committed, so it was not
+            // published and the PTY is never written. The execution
+            // remains at its last persisted state with journal_error;
+            // recovery marks it outcome_unknown. No blind retry.
             return;
         }
         let run_id = match session
-            .run_command_prechecked(command.clone(), source, &client_id)
+            .run_command_prechecked(command.clone(), source, &client_id, &id)
             .await
         {
             Ok(run_id) => run_id,
-            Err(e) => {
+            Err(PrecheckedError::NotExecuted(e)) => {
                 self.transition(&id, ExecutionState::Failed, None, rule, Some(e));
+                return;
+            }
+            Err(PrecheckedError::WriteUnknown(e)) => {
+                // Partial PTY write cannot be ruled out.
+                self.transition(
+                    &id,
+                    ExecutionState::OutcomeUnknown,
+                    None,
+                    rule,
+                    Some(format!("PTY write outcome unknown, not retried: {e}")),
+                );
                 return;
             }
         };
@@ -855,7 +1092,7 @@ impl ExecutionRegistry {
                 if !output.is_empty() {
                     self.push_detail_event(&id, "output", output);
                 }
-                let state = if interrupt_sent_at.is_some() && cancel_requested {
+                let state = if cancel_requested {
                     ExecutionState::Cancelled
                 } else if interrupt_sent_at.is_some() {
                     ExecutionState::DeadlineExceeded
@@ -883,7 +1120,7 @@ impl ExecutionRegistry {
                         e.deadline_exceeded = true;
                     }
                 }
-                let _ = session.interrupt_managed();
+                let _ = session.interrupt_managed(&id);
                 interrupt_sent_at = Some(Instant::now());
                 self.push_detail_event(
                     &id,
@@ -948,34 +1185,51 @@ impl ExecutionRegistry {
         id: &str,
         sessions: &SessionManager,
     ) -> Option<ExecutionView> {
-        let (state, session_id) = {
+        // Linearized against the drive task's submit claim under the
+        // same lock: cancel before the claim wins and the PTY is never
+        // written; cancel after the claim interrupts only this
+        // execution's ownership. The cancel flag is committed through
+        // the same commit point; if that commit fails the flag is
+        // still set in memory (safety input) with journal_error
+        // surfaced, so execution is still prevented.
+        let (claimed, session_id) = {
             let mut inner = self.inner.lock().unwrap();
             let exec = inner
                 .executions
-                .get_mut(id)
+                .get(id)
                 .filter(|e| e.client_id == client_id)?;
             if exec.state.is_terminal() {
                 return Some(exec.view());
             }
-            exec.cancel_requested = true;
-            let effective = if exec.submit_claimed && !exec.state.is_terminal() {
-                ExecutionState::Running
-            } else {
-                exec.state
-            };
-            (effective, exec.session_id.clone())
+            let claimed = exec.submit_claimed;
+            let session_id = exec.session_id.clone();
+            let mut candidate = exec.clone();
+            candidate.cancel_requested = true;
+            push_event(
+                &mut candidate,
+                self.event_cap,
+                "cancel_requested",
+                Some("cancellation requested".into()),
+            );
+            match self.commit_candidate(&mut inner, &candidate) {
+                Ok(()) => {
+                    inner.executions.insert(id.to_string(), candidate);
+                }
+                Err(e) => {
+                    if let Some(exec) = inner.executions.get_mut(id) {
+                        exec.cancel_requested = true;
+                        exec.journal_error = Some(e);
+                    }
+                }
+            }
+            (claimed, session_id)
         };
-        if state != ExecutionState::Running {
-            // Pre-running: terminal now; an in-flight approval re-validates
-            // and will not execute even if later approved.
+        if !claimed {
+            // Pre-claim: terminal now; an in-flight approval
+            // re-validates and will not execute even if later approved.
             self.transition(id, ExecutionState::Cancelled, None, None, None);
         } else if let Some(session) = sessions.get(&session_id) {
-            let _ = session.interrupt_managed();
-            self.push_detail_event(
-                id,
-                "cancel_requested",
-                "interrupt sent; awaiting proof of termination".into(),
-            );
+            let _ = session.interrupt_managed(id);
         }
         self.get(client_id, id)
     }
@@ -994,28 +1248,6 @@ fn push_event(exec: &mut Execution, cap: usize, kind: &str, detail: Option<Strin
     });
     while exec.events.len() > cap {
         exec.events.pop_front();
-    }
-}
-
-fn clone_execution_meta(exec: &Execution) -> Execution {
-    Execution {
-        id: exec.id.clone(),
-        client_id: exec.client_id.clone(),
-        session_id: exec.session_id.clone(),
-        idempotency_key: exec.idempotency_key.clone(),
-        payload_hash: exec.payload_hash.clone(),
-        turn_ref: exec.turn_ref.clone(),
-        state: exec.state,
-        exit_code: exec.exit_code,
-        rule: exec.rule.clone(),
-        created_at: exec.created_at.clone(),
-        updated_at: exec.updated_at.clone(),
-        events: exec.events.clone(),
-        next_seq: exec.next_seq,
-        cancel_requested: exec.cancel_requested,
-        deadline_exceeded: exec.deadline_exceeded,
-        submit_claimed: exec.submit_claimed,
-        recovered_gap: exec.recovered_gap,
     }
 }
 
@@ -1046,6 +1278,7 @@ mod tests {
             audit.clone(),
         );
         sessions.insert_for_test("s1".to_string(), Arc::clone(&sess));
+        let journal = journal.or_else(|| Some(tmp.join("executions-journal.jsonl")));
         let reg = ExecutionRegistry::with_clients(clients, audit, journal)
             .with_test_options(Duration::from_millis(300), 3);
         (reg, sessions, tmp, sess, written)
@@ -1198,7 +1431,7 @@ mod tests {
         std::fs::write(
             &journal,
             format!(
-                "{{\"execution_id\":\"e1\",\"client_id\":\"pb\",\"session_id\":\"s1\",\"idempotency_key\":\"k1\",\"payload_hash\":\"{hash}\",\"state\":\"running\",\"exit_code\":null,\"rule\":null,\"created_at\":\"t\",\"updated_at\":\"t\"}}\n"
+                "{{\"commit_seq\":1,\"execution_id\":\"e1\",\"client_id\":\"pb\",\"session_id\":\"s1\",\"idempotency_key\":\"k1\",\"payload_hash\":\"{hash}\",\"turn_ref\":\"turn-1\",\"state\":\"running\",\"exit_code\":null,\"rule\":null,\"cancel_requested\":false,\"created_at\":\"t\",\"updated_at\":\"t\",\"next_seq\":2,\"events\":[{{\"seq\":1,\"kind\":\"state\",\"state\":\"running\",\"exit_code\":null,\"detail\":null,\"ts\":\"t\"}}]}}\n"
             ),
         )
         .unwrap();
@@ -1304,5 +1537,208 @@ mod tests {
         assert!(gap, "evicted early events must signal a gap");
         assert!(events.iter().all(|e| e.seq > 0));
         let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn terminal_commit_failure_not_published_and_restart_unknown() {
+        let tmp = std::env::temp_dir().join(format!("cwt-exec-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let journal = tmp.join("j.jsonl");
+        let (reg, sessions, tmp2, sess, written) = setup(
+            vec![client("pb", "synthetic-token", &["s1"])],
+            Some(journal.clone()),
+        );
+        let (view, _) = reg
+            .submit("pb", req("kt", "echo hello"), &sessions)
+            .unwrap();
+        wait_state(&reg, "pb", &view.execution_id, ExecutionState::Running).await;
+        // Fault injection: journal path becomes a directory, so the
+        // terminal commit cannot be persisted.
+        let saved = tmp.join("j.saved");
+        std::fs::rename(&journal, &saved).unwrap();
+        std::fs::create_dir(&journal).unwrap();
+        sess.finish_run_for_test(0);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let view2 = reg.get("pb", &view.execution_id).unwrap();
+        assert_eq!(
+            view2.state,
+            ExecutionState::Running,
+            "unpersisted terminal state must not be published"
+        );
+        assert!(view2.journal_error.is_some());
+        assert!(reg.journal_error().is_some());
+        // New work stops explicitly instead of losing facts.
+        let err = reg
+            .submit("pb", req("kt2", "echo hello"), &sessions)
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
+        // Restart from the last durable ledger: outcome_unknown, and
+        // idempotent replay does not re-execute.
+        std::fs::remove_dir(&journal).unwrap();
+        std::fs::rename(&saved, &journal).unwrap();
+        drop(reg);
+        let before = written.lock().unwrap().len();
+        let (reg2, sessions2, tmp3, _, _) = setup(
+            vec![client("pb", "synthetic-token", &["s1"])],
+            Some(journal),
+        );
+        let restored = reg2.get("pb", &view.execution_id).unwrap();
+        assert_eq!(restored.state, ExecutionState::OutcomeUnknown);
+        let (replay, created) = reg2
+            .submit("pb", req("kt", "echo hello"), &sessions2)
+            .unwrap();
+        assert!(!created);
+        assert_eq!(replay.execution_id, view.execution_id);
+        assert_eq!(written.lock().unwrap().len(), before);
+        let _ = std::fs::remove_dir_all(tmp);
+        let _ = std::fs::remove_dir_all(tmp2);
+        let _ = std::fs::remove_dir_all(tmp3);
+    }
+
+    #[tokio::test]
+    async fn corrupt_or_out_of_order_journal_stops_service() {
+        for (name, body) in [
+            ("bad", "not json\n".to_string()),
+            (
+                "order",
+                "{\"commit_seq\":2,\"execution_id\":\"e1\",\"client_id\":\"pb\",\"session_id\":\"s1\",\"idempotency_key\":\"k1\",\"payload_hash\":\"h\",\"state\":\"running\",\"next_seq\":1,\"events\":[]}\n{\"commit_seq\":1,\"execution_id\":\"e1\",\"client_id\":\"pb\",\"session_id\":\"s1\",\"idempotency_key\":\"k1\",\"payload_hash\":\"h\",\"state\":\"exited\",\"next_seq\":1,\"events\":[]}\n".to_string(),
+            ),
+        ] {
+            let tmp =
+                std::env::temp_dir().join(format!("cwt-exec-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&tmp).unwrap();
+            let journal = tmp.join("j.jsonl");
+            std::fs::write(&journal, body).unwrap();
+            let (reg, sessions, tmp2, _, written) = setup(
+                vec![client("pb", "synthetic-token", &["s1"])],
+                Some(journal),
+            );
+            assert!(reg.journal_error().is_some(), "{name} journal must stop service");
+            let err = reg
+                .submit("pb", req("kx", "echo hello"), &sessions)
+                .unwrap_err();
+            assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE, "{name}");
+            assert!(written.lock().unwrap().is_empty(), "{name}: nothing executed");
+            let _ = std::fs::remove_dir_all(tmp);
+            let _ = std::fs::remove_dir_all(tmp2);
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_key_single_execution_and_same_session_one_winner() {
+        let (reg, sessions, tmp, sess, written) =
+            setup(vec![client("pb", "synthetic-token", &["s1"])], None);
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let reg = reg.clone();
+            let sessions = sessions.clone();
+            handles.push(tokio::spawn(async move {
+                reg.submit("pb", req("kconc", "echo hello"), &sessions)
+            }));
+        }
+        let mut ids = Vec::new();
+        let mut created = 0;
+        for h in handles {
+            let (view, was_created) = h.await.unwrap().unwrap();
+            ids.push(view.execution_id);
+            created += was_created as usize;
+        }
+        assert!(ids.iter().all(|id| *id == ids[0]));
+        assert_eq!(created, 1, "exactly one execution created");
+        wait_state(&reg, "pb", &ids[0], ExecutionState::Running).await;
+        // Concurrent different key on the busy session: conflict, no write.
+        let err = reg
+            .submit("pb", req("kother", "echo hello"), &sessions)
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        sess.finish_run_for_test(0);
+        wait_state(&reg, "pb", &ids[0], ExecutionState::Exited).await;
+        let text = String::from_utf8_lossy(&written.lock().unwrap()).to_string();
+        assert_eq!(text.matches("ZWNobyBoZWxsbw==").count(), 1);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn cancel_previous_never_interrupts_next_and_release_restores_legacy() {
+        let (reg, sessions, tmp, sess, written) =
+            setup(vec![client("pb", "synthetic-token", &["s1"])], None);
+        // Controller freeze: locked session cannot be reserved.
+        sess.set_agent_lock(true);
+        assert!(reg
+            .submit("pb", req("kf", "echo hello"), &sessions)
+            .is_err());
+        sess.set_agent_lock(false);
+
+        let (first, _) = reg
+            .submit("pb", req("k1st", "echo hello"), &sessions)
+            .unwrap();
+        wait_state(&reg, "pb", &first.execution_id, ExecutionState::Running).await;
+        reg.cancel("pb", &first.execution_id, &sessions).unwrap();
+        sess.finish_run_for_test(130);
+        wait_state(&reg, "pb", &first.execution_id, ExecutionState::Cancelled).await;
+
+        let (second, _) = reg
+            .submit("pb", req("k2nd", "echo hello"), &sessions)
+            .unwrap();
+        wait_state(&reg, "pb", &second.execution_id, ExecutionState::Running).await;
+        assert_eq!(
+            sess.managed_execution_id().as_deref(),
+            Some(second.execution_id.as_str())
+        );
+        let before = written.lock().unwrap().len();
+        // Stale cancel of the previous execution and a direct stale
+        // interrupt must not touch the running next execution.
+        reg.cancel("pb", &first.execution_id, &sessions).unwrap();
+        assert!(sess.interrupt_managed(&first.execution_id).is_err());
+        assert_eq!(written.lock().unwrap().len(), before);
+        sess.finish_run_for_test(0);
+        wait_state(&reg, "pb", &second.execution_id, ExecutionState::Exited).await;
+        // Ownership released at terminal: legacy input works again.
+        for _ in 0..50 {
+            if sess.managed_execution_id().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(sess.managed_execution_id().is_none());
+        assert!(sess.write_raw("x").is_ok());
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn journal_compaction_keeps_capacity_bounded() {
+        let tmp = std::env::temp_dir().join(format!("cwt-exec-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let journal = tmp.join("j.jsonl");
+        let (reg, sessions, tmp2, sess, _) = setup(
+            vec![client("pb", "synthetic-token", &["s1"])],
+            Some(journal.clone()),
+        );
+        let reg = reg.with_journal_max_bytes(6144);
+        let mut last_id = String::new();
+        for i in 0..6 {
+            let (view, _) = reg
+                .submit("pb", req(&format!("kc{i}"), "echo hello"), &sessions)
+                .unwrap();
+            wait_state(&reg, "pb", &view.execution_id, ExecutionState::Running).await;
+            sess.finish_run_for_test(0);
+            wait_state(&reg, "pb", &view.execution_id, ExecutionState::Exited).await;
+            last_id = view.execution_id;
+            let len = std::fs::metadata(&journal).unwrap().len();
+            assert!(len <= 6144, "journal {len} exceeds bound after exec {i}");
+        }
+        drop(reg);
+        let (reg2, _s, tmp3, _, _) = setup(
+            vec![client("pb", "synthetic-token", &["s1"])],
+            Some(journal),
+        );
+        assert!(reg2.journal_error().is_none());
+        assert_eq!(
+            reg2.get("pb", &last_id).unwrap().state,
+            ExecutionState::Exited
+        );
+        let _ = std::fs::remove_dir_all(tmp);
+        let _ = std::fs::remove_dir_all(tmp2);
+        let _ = std::fs::remove_dir_all(tmp3);
     }
 }

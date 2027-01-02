@@ -266,11 +266,28 @@ struct SessionInner {
     command_history: VecDeque<CommandHistoryEntry>,
     next_run_id: u64,
     active_run_id: Option<u64>,
-    /// Client that exclusively bound this session via the executions API.
-    managed_by: Option<String>,
+    /// Execution that exclusively owns this session via the executions
+    /// API. Ownership is per-execution, not per-client: a previous
+    /// execution's cancel/interrupt can never touch the next one.
+    managed_by: Option<ManagedOwner>,
     /// Held from legacy preflight until submission completes, closing the
     /// race between legacy checks and managed reservation.
     submit_claim: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedOwner {
+    pub client_id: String,
+    pub execution_id: String,
+}
+
+/// Why a prechecked managed write did not complete. `NotExecuted` is
+/// proven before any PTY write; `WriteUnknown` may have partially
+/// written and must never be blindly retried.
+#[derive(Debug)]
+pub enum PrecheckedError {
+    NotExecuted(String),
+    WriteUnknown(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -530,13 +547,20 @@ impl PtySession {
         Ok(())
     }
 
-    /// Ctrl+C for the executions API owner; bypasses the legacy isolation
-    /// check only, never policy/approval (already decided before running).
-    pub fn interrupt_managed(&self) -> Result<(), String> {
-        if lock_recover(&self.inner, "session.interrupt_managed.state").state
-            == CommandState::Exited
+    /// Ctrl+C for the owning execution only; bypasses the legacy
+    /// isolation check only, never policy/approval. A stale execution
+    /// id is rejected, so cancelling a previous execution cannot
+    /// interrupt the next one.
+    pub fn interrupt_managed(&self, execution_id: &str) -> Result<(), String> {
         {
-            return Err("Session has already exited.".to_string());
+            let guard = lock_recover(&self.inner, "session.interrupt_managed.state");
+            if guard.state == CommandState::Exited {
+                return Err("Session has already exited.".to_string());
+            }
+            match &guard.managed_by {
+                Some(owner) if owner.execution_id == execution_id => {}
+                _ => return Err("Session is not owned by this execution.".to_string()),
+            }
         }
         let mut writer = lock_recover(&self.writer, "session.interrupt_managed.io");
         writer
@@ -552,18 +576,46 @@ impl PtySession {
     pub fn managed_by(&self) -> Option<String> {
         lock_recover(&self.inner, "session.managed_by")
             .managed_by
-            .clone()
+            .as_ref()
+            .map(|o| o.client_id.clone())
+    }
+
+    pub fn managed_execution_id(&self) -> Option<String> {
+        lock_recover(&self.inner, "session.managed_execution_id")
+            .managed_by
+            .as_ref()
+            .map(|o| o.execution_id.clone())
+    }
+
+    /// Release managed ownership iff it still belongs to `execution_id`.
+    /// The controller's freeze path is `set_agent_lock`; this release is
+    /// only invoked by the executions layer at a proven terminal state
+    /// (or a submit that never persisted), never by legacy callers.
+    pub fn release_managed(&self, execution_id: &str) -> bool {
+        let mut guard = lock_recover(&self.inner, "session.release_managed");
+        match &guard.managed_by {
+            Some(owner) if owner.execution_id == execution_id => {
+                guard.managed_by = None;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Atomically bind this session to an executions client and reserve it
     /// for one execution: requires Idle, unlocked, no legacy submission in
     /// flight, and no different managing client.
-    pub fn try_bind_managed(&self, client_id: &str) -> Result<SessionSnapshot, String> {
+    pub fn try_bind_managed(
+        &self,
+        client_id: &str,
+        execution_id: &str,
+    ) -> Result<SessionSnapshot, String> {
         let mut guard = lock_recover(&self.inner, "session.try_bind_managed");
         if let Some(owner) = &guard.managed_by {
-            if owner != client_id {
-                return Err("Session is managed by another executions client.".to_string());
+            if owner.execution_id != execution_id {
+                return Err("Session is reserved by another execution.".to_string());
             }
+            return Ok(guard.snapshot());
         }
         if guard.state == CommandState::Exited {
             return Err("Session has already exited.".to_string());
@@ -577,14 +629,20 @@ impl PtySession {
         if guard.state != CommandState::Idle {
             return Err("Session is not idle.".to_string());
         }
-        guard.managed_by = Some(client_id.to_string());
+        guard.managed_by = Some(ManagedOwner {
+            client_id: client_id.to_string(),
+            execution_id: execution_id.to_string(),
+        });
         Ok(guard.snapshot())
     }
 
     /// Re-validate after approval, immediately before execution.
-    pub fn managed_still_valid(&self, client_id: &str) -> bool {
+    pub fn managed_still_valid(&self, client_id: &str, execution_id: &str) -> bool {
         let guard = lock_recover(&self.inner, "session.managed_still_valid");
-        guard.managed_by.as_deref() == Some(client_id)
+        guard
+            .managed_by
+            .as_ref()
+            .is_some_and(|o| o.client_id == client_id && o.execution_id == execution_id)
             && guard.state == CommandState::Idle
             && !guard.agent_input_locked
             && !guard.submit_claim
@@ -598,15 +656,24 @@ impl PtySession {
         command: String,
         source: String,
         client_id: &str,
-    ) -> Result<u64, String> {
+        execution_id: &str,
+    ) -> Result<u64, PrecheckedError> {
         let trimmed = command.trim().to_string();
         let (shell, run_id) = {
             let mut guard = lock_recover(&self.inner, "session.run_prechecked.mark");
-            if guard.managed_by.as_deref() != Some(client_id) {
-                return Err("Session is not managed by this client.".to_string());
+            if !guard
+                .managed_by
+                .as_ref()
+                .is_some_and(|o| o.client_id == client_id && o.execution_id == execution_id)
+            {
+                return Err(PrecheckedError::NotExecuted(
+                    "Session is not owned by this execution.".to_string(),
+                ));
             }
             if guard.state != CommandState::Idle || guard.agent_input_locked || guard.submit_claim {
-                return Err("Session is not idle/unlocked for managed execution.".to_string());
+                return Err(PrecheckedError::NotExecuted(
+                    "Session is not idle/unlocked for managed execution.".to_string(),
+                ));
             }
             guard.last_command = Some(trimmed.clone());
             guard.last_exit_code = None;
@@ -649,7 +716,9 @@ impl PtySession {
                 guard.finish_active_run(None);
             }
             guard.bump_version();
-            return Err(err);
+            // The write may have partially reached the PTY: outcome is
+            // unknown and the caller must not blindly retry.
+            return Err(PrecheckedError::WriteUnknown(err));
         }
         self.push_snapshot();
         Ok(run_id)

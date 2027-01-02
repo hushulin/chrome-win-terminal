@@ -80,6 +80,12 @@ a bound session is isolated from legacy UI/WS writes; same idempotency
 key + same payload returns the original execution, different payload
 conflicts; daemon restart recovers non-terminal executions as
 `outcome_unknown` and never replays them; interrupt without proof of
-termination is `outcome_unknown`, never a fake kill. Lifecycle audit
+termination is `outcome_unknown`, never a fake kill. The journal is the
+execution fact source: every state is published only after a single
+sequential commit (append + sync, with bounded compaction) succeeds;
+a corrupt/out-of-order/unreadable journal or a failed commit stops new
+work explicitly (`503` / `journal_error`) instead of treating the
+ledger as empty. Session ownership is bound to one execution id, so a
+previous execution's cancel can never interrupt the next. Lifecycle audit
 (no credentials, no command text) goes to `executions.jsonl` beside
 `audit.jsonl`.
