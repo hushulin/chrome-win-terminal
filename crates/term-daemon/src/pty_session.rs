@@ -780,7 +780,6 @@ impl PtySession {
     }
 
     #[cfg(test)]
-    #[cfg(test)]
     pub(crate) fn inject_output_for_test(&self, text: &str) {
         let mut guard = lock_recover(&self.inner, "session.inject_output_for_test");
         guard.clean_recent_total_bytes += text.len() as u64;
@@ -789,6 +788,7 @@ impl PtySession {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn finish_run_for_test(&self, exit_code: i32) {
         let mut guard = lock_recover(&self.inner, "session.finish_for_test");
         guard.last_exit_code = Some(exit_code);
