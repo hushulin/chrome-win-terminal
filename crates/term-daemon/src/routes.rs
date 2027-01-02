@@ -460,6 +460,7 @@ async fn get_execution(
 #[derive(Deserialize, Default)]
 pub struct EventsQuery {
     after: Option<u64>,
+    wait_ms: Option<u64>,
 }
 
 async fn get_execution_events(
@@ -472,7 +473,16 @@ async fn get_execution_events(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    match state.executions.events(&client, &id, q.after.unwrap_or(0)) {
+    match state
+        .executions
+        .wait_events(
+            &client,
+            &id,
+            q.after.unwrap_or(0),
+            std::time::Duration::from_millis(q.wait_ms.unwrap_or(0).min(5000)),
+        )
+        .await
+    {
         Some((events, gap)) => {
             Json(serde_json::json!({ "events": events, "gap": gap })).into_response()
         }
