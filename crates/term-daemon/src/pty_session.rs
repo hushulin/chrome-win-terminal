@@ -263,6 +263,11 @@ struct SessionInner {
     clean_recent: VecDeque<u8>,
     clean_recent_total_bytes: u64,
     clean_recent_truncated: bool,
+    /// Execution-scoped output capture: only chunks read while this
+    /// run is active, so pre/post-run PTY output never mixes in.
+    managed_output: VecDeque<u8>,
+    managed_output_total_bytes: u64,
+    managed_output_run_id: Option<u64>,
     command_history: VecDeque<CommandHistoryEntry>,
     next_run_id: u64,
     active_run_id: Option<u64>,
@@ -688,6 +693,7 @@ impl PtySession {
         source: String,
         client_id: &str,
         execution_id: &str,
+        deadline: Instant,
     ) -> Result<u64, PrecheckedError> {
         // Mark-Running and the payload write are one gated timing
         // with interrupt/bind/release: a cancel either records
@@ -700,6 +706,13 @@ impl PtySession {
         let execution_id = execution_id.to_string();
         let result = tokio::task::spawn_blocking(move || {
             let _gate = lock_recover(&gate, "session.run_prechecked.gate");
+            // Total deadline is fixed at request receipt; time spent
+            // waiting for io_gate counts. Expired here = no new write.
+            if Instant::now() >= deadline {
+                return Err(PrecheckedError::NotExecuted(
+                    "Total deadline exceeded before PTY write; not executed.".to_string(),
+                ));
+            }
             let trimmed = command.trim().to_string();
             let (shell, run_id) = {
                 let mut guard = lock_recover(&inner, "session.run_prechecked.mark");
@@ -732,6 +745,9 @@ impl PtySession {
                 guard.clean_recent.clear();
                 guard.clean_recent_total_bytes = 0;
                 guard.clean_recent_truncated = false;
+                guard.managed_output.clear();
+                guard.managed_output_total_bytes = 0;
+                guard.managed_output_run_id = None;
                 let id = guard.record_history_entry(
                     trimmed.clone(),
                     source,
@@ -741,6 +757,7 @@ impl PtySession {
                     None,
                 );
                 guard.active_run_id = Some(id);
+                guard.managed_output_run_id = Some(id);
                 guard.bump_version();
                 (guard.shell, id)
             };
@@ -783,9 +800,25 @@ impl PtySession {
     pub(crate) fn inject_output_for_test(&self, text: &str) {
         let mut guard = lock_recover(&self.inner, "session.inject_output_for_test");
         guard.clean_recent_total_bytes += text.len() as u64;
-        for b in text.bytes() {
-            guard.clean_recent.push_back(b);
+        push_clean_recent(&mut guard.clean_recent, text);
+        if guard.managed_output_run_id.is_some()
+            && guard.managed_output_run_id == guard.active_run_id
+        {
+            guard.managed_output_total_bytes += text.len() as u64;
+            push_clean_recent(&mut guard.managed_output, text);
         }
+    }
+
+    /// Run-scoped output snapshot; None if `run_id` is not the captured run.
+    pub fn managed_output(&self, run_id: u64) -> Option<(String, u64)> {
+        let guard = lock_recover(&self.inner, "session.managed_output");
+        if guard.managed_output_run_id != Some(run_id) {
+            return None;
+        }
+        Some((
+            deque_to_lossy_string(&guard.managed_output),
+            guard.managed_output_total_bytes,
+        ))
     }
 
     #[cfg(test)]
@@ -1012,6 +1045,9 @@ impl PtySession {
             guard.clean_recent.clear();
             guard.clean_recent_total_bytes = 0;
             guard.clean_recent_truncated = false;
+            guard.managed_output.clear();
+            guard.managed_output_total_bytes = 0;
+            guard.managed_output_run_id = None;
             let id = guard.record_history_entry(
                 trimmed.clone(),
                 source,
@@ -1210,6 +1246,9 @@ impl SessionManager {
             clean_recent: VecDeque::with_capacity(8192),
             clean_recent_total_bytes: 0,
             clean_recent_truncated: false,
+            managed_output: VecDeque::new(),
+            managed_output_total_bytes: 0,
+            managed_output_run_id: None,
             command_history: VecDeque::new(),
             next_run_id: 1,
             active_run_id: None,
@@ -1294,6 +1333,15 @@ fn spawn_pty_reader(
                             .saturating_add(clean_chunk.len() as u64);
                         if push_clean_recent(&mut guard.clean_recent, &clean_chunk) {
                             guard.clean_recent_truncated = true;
+                        }
+                        if guard.state == CommandState::Running
+                            && guard.managed_output_run_id.is_some()
+                            && guard.managed_output_run_id == guard.active_run_id
+                        {
+                            guard.managed_output_total_bytes = guard
+                                .managed_output_total_bytes
+                                .saturating_add(clean_chunk.len() as u64);
+                            push_clean_recent(&mut guard.managed_output, &clean_chunk);
                         }
 
                         for ev in events {
@@ -1596,6 +1644,9 @@ pub(crate) mod tests {
             clean_recent: VecDeque::new(),
             clean_recent_total_bytes: 0,
             clean_recent_truncated: false,
+            managed_output: VecDeque::new(),
+            managed_output_total_bytes: 0,
+            managed_output_run_id: None,
             command_history: VecDeque::new(),
             next_run_id: 1,
             active_run_id: None,
@@ -2718,6 +2769,30 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
     #[tokio::test]
+    async fn prechecked_expired_deadline_never_writes() {
+        let tmp_dir = std::env::temp_dir().join(format!("cwt-gate-{}", Uuid::new_v4().simple()));
+        let audit = AuditLogger::new(tmp_dir.clone(), true);
+        let (sess, written, _) =
+            build_mock_session_with_owner("s-gate3", None, ShellKind::Pwsh, audit);
+        sess.try_bind_managed("pb", "exec-1").unwrap();
+        // Deadline already passed while waiting for io_gate/approval:
+        // checked inside the gate, no new PTY write.
+        let err = sess
+            .run_command_prechecked(
+                "echo hi".into(),
+                "executions:pb".into(),
+                "pb",
+                "exec-1",
+                Instant::now() - Duration::from_millis(1),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PrecheckedError::NotExecuted(_)));
+        assert!(written.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
     async fn managed_cancel_before_write_refuses_late_prechecked_submit() {
         let tmp_dir = std::env::temp_dir().join(format!("cwt-gate-{}", Uuid::new_v4().simple()));
         let audit = AuditLogger::new(tmp_dir.clone(), true);
@@ -2727,7 +2802,13 @@ pub(crate) mod tests {
         // Cancel lands after claim, before any payload write.
         sess.interrupt_managed("exec-1").unwrap();
         let err = sess
-            .run_command_prechecked("echo hi".into(), "executions:pb".into(), "pb", "exec-1")
+            .run_command_prechecked(
+                "echo hi".into(),
+                "executions:pb".into(),
+                "pb",
+                "exec-1",
+                Instant::now() + Duration::from_secs(60),
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, PrecheckedError::NotExecuted(_)));
@@ -2738,9 +2819,15 @@ pub(crate) mod tests {
         assert!(sess.release_managed("exec-1"));
         // Next execution is unaffected by the previous cancellation.
         sess.try_bind_managed("pb", "exec-2").unwrap();
-        sess.run_command_prechecked("echo hi".into(), "executions:pb".into(), "pb", "exec-2")
-            .await
-            .unwrap();
+        sess.run_command_prechecked(
+            "echo hi".into(),
+            "executions:pb".into(),
+            "pb",
+            "exec-2",
+            Instant::now() + Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
         assert!(!written.lock().unwrap().is_empty());
         let _ = fs::remove_dir_all(&tmp_dir);
     }
@@ -2784,8 +2871,14 @@ pub(crate) mod tests {
         sess.try_bind_managed("pb", "exec-1").unwrap();
         let s1 = Arc::clone(&sess);
         let submit = tokio::spawn(async move {
-            s1.run_command_prechecked("echo hi".into(), "executions:pb".into(), "pb", "exec-1")
-                .await
+            s1.run_command_prechecked(
+                "echo hi".into(),
+                "executions:pb".into(),
+                "pb",
+                "exec-1",
+                Instant::now() + Duration::from_secs(60),
+            )
+            .await
         });
         // Poll without blocking the single-threaded test runtime.
         let mut entered = false;

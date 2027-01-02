@@ -42,6 +42,10 @@ pub enum ExecutionState {
     Submitted,
     Classifying,
     AwaitingApproval,
+    /// Durable side-effect intent committed before any PTY write;
+    /// distinct from Running, which is published only after the
+    /// write is proven. Recovery treats it as outcome_unknown.
+    Dispatching,
     Running,
     Exited,
     Blocked,
@@ -704,13 +708,13 @@ impl ExecutionRegistry {
         }
     }
 
-    fn push_detail_event(&self, id: &str, kind: &str, detail: String) {
+    fn push_detail_event(&self, id: &str, kind: &str, detail: String) -> bool {
         let mut inner = self.inner.lock().unwrap();
         let Some(exec) = inner.executions.get(id) else {
-            return;
+            return false;
         };
-        if exec.state.is_terminal() && kind != "output" {
-            return;
+        if exec.state.is_terminal() && kind != "output" && kind != "output_gap" {
+            return false;
         }
         let mut candidate = exec.clone();
         push_event(
@@ -724,11 +728,13 @@ impl ExecutionRegistry {
                 inner.executions.insert(id.to_string(), candidate);
                 drop(inner);
                 self.changed.notify_waiters();
+                true
             }
             Err(e) => {
                 if let Some(exec) = inner.executions.get_mut(id) {
                     exec.journal_error = Some(e);
                 }
+                false
             }
         }
     }
@@ -751,6 +757,9 @@ impl ExecutionRegistry {
         req: SubmitReq,
         sessions: &SessionManager,
     ) -> Result<(ExecutionView, bool), (StatusCode, String)> {
+        // Total deadline fixed at original receipt: reservation,
+        // journal commit, scheduling, approval and gate waits count.
+        let received_at = Instant::now();
         if req.command.trim().is_empty() || req.command.len() > MAX_COMMAND_BYTES {
             return Err((StatusCode::BAD_REQUEST, "command empty or too large".into()));
         }
@@ -828,10 +837,9 @@ impl ExecutionRegistry {
             // terminal state may still hold the session binding until
             // its drive task releases it; release exactly that binding.
             if let Some(prev) = session.managed_execution_id() {
-                let prev_terminal = inner
-                    .executions
-                    .get(&prev)
-                    .is_some_and(|e| e.state.is_terminal());
+                let prev_terminal = inner.executions.get(&prev).is_some_and(|e| {
+                    e.state.is_terminal() && e.state != ExecutionState::OutcomeUnknown
+                });
                 if prev_terminal {
                     session.release_managed(&prev);
                 }
@@ -884,7 +892,7 @@ impl ExecutionRegistry {
                 id,
                 session,
                 command,
-                Instant::now() + Duration::from_secs(timeout_secs),
+                received_at + Duration::from_secs(timeout_secs),
                 approval_expiry_secs,
             )
             .await;
@@ -906,12 +914,14 @@ impl ExecutionRegistry {
         // If the terminal commit failed, the execution stays
         // non-terminal with journal_error and the session stays frozen
         // under this execution rather than being handed on silently.
+        // OutcomeUnknown keeps the session isolated until lawful
+        // recovery; it is never auto-released for the next execution.
         let terminal = {
             let inner = self.inner.lock().unwrap();
             inner
                 .executions
                 .get(&id)
-                .is_some_and(|e| e.state.is_terminal())
+                .is_some_and(|e| e.state.is_terminal() && e.state != ExecutionState::OutcomeUnknown)
         };
         if terminal {
             session.release_managed(&id);
@@ -1068,9 +1078,25 @@ impl ExecutionRegistry {
             );
             return;
         }
+        // Durable intent before any PTY write: if this commit fails,
+        // nothing is written and the session stays frozen (journal
+        // error stops the service) rather than executing unrecorded.
+        if !self.transition(&id, ExecutionState::Dispatching, None, rule.clone(), None) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            self.transition(
+                &id,
+                ExecutionState::DeadlineExceeded,
+                None,
+                rule,
+                Some("total deadline exceeded before PTY write; not executed".into()),
+            );
+            return;
+        }
 
         let run_id = match session
-            .run_command_prechecked(command.clone(), source, &client_id, &id)
+            .run_command_prechecked(command.clone(), source, &client_id, &id, deadline)
             .await
         {
             Ok(run_id) => run_id,
@@ -1100,9 +1126,9 @@ impl ExecutionRegistry {
 
         let mut interrupt_sent_at: Option<Instant> = None;
         let mut emitted_output_bytes: u64 = 0;
-        let mut output_gap_reported = false;
+        let mut output_delivery_failed = false;
         loop {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
             let snap = session.snapshot();
             let finished = snap
                 .command_history
@@ -1112,33 +1138,51 @@ impl ExecutionRegistry {
             if terminal {
                 return;
             }
-            // Incremental execution-scoped output: recent_output is
-            // cleared per run, so byte offsets belong to this run only.
-            {
-                let total = snap.recent_output_total_bytes;
-                if total > emitted_output_bytes {
-                    let shown = snap.recent_output.as_bytes();
-                    let available_start = total.saturating_sub(shown.len() as u64);
-                    if emitted_output_bytes < available_start && !output_gap_reported {
-                        output_gap_reported = true;
-                        self.push_detail_event(
-                            &id,
-                            "output_gap",
-                            format!(
-                                "output bytes {}..{} evicted before delivery",
-                                emitted_output_bytes, available_start
-                            ),
-                        );
-                    }
-                    let start = emitted_output_bytes.max(available_start);
-                    let offset = (start - available_start) as usize;
-                    if offset < shown.len() {
-                        let chunk = String::from_utf8_lossy(&shown[offset..]).into_owned();
-                        for part in chunk.chars().collect::<Vec<_>>().chunks(2048) {
-                            self.push_detail_event(&id, "output", part.iter().collect());
+            // Run-scoped incremental output; cursor advances only
+            // after each gap/output event is durably committed.
+            if !output_delivery_failed {
+                if let Some((shown_text, total)) = session.managed_output(run_id) {
+                    if total > emitted_output_bytes {
+                        let shown = shown_text.as_bytes();
+                        let available_start = total.saturating_sub(shown.len() as u64);
+                        let mut ok = true;
+                        if emitted_output_bytes < available_start {
+                            ok = self.push_detail_event(
+                                &id,
+                                "output_gap",
+                                format!(
+                                    "output bytes {}..{} evicted before delivery",
+                                    emitted_output_bytes, available_start
+                                ),
+                            );
+                            if ok {
+                                emitted_output_bytes = available_start;
+                            }
+                        }
+                        if ok {
+                            let start = emitted_output_bytes.max(available_start);
+                            let offset = (start - available_start) as usize;
+                            if offset < shown.len() {
+                                let chunk = String::from_utf8_lossy(&shown[offset..]).into_owned();
+                                for part in chunk.chars().collect::<Vec<_>>().chunks(2048) {
+                                    if !self.push_detail_event(&id, "output", part.iter().collect())
+                                    {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok {
+                                emitted_output_bytes = total;
+                            }
+                        }
+                        if !ok {
+                            // Deterministic failure: journal_error is
+                            // queryable on the view, cursor not advanced,
+                            // no silent skip; stop retrying commits.
+                            output_delivery_failed = true;
                         }
                     }
-                    emitted_output_bytes = total;
                 }
             }
             if let Some(entry) = finished {
@@ -1504,7 +1548,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_running_unproven_is_outcome_unknown() {
-        let (reg, sessions, tmp, _, _) =
+        let (reg, sessions, tmp, sess, _) =
             setup(vec![client("pb", "synthetic-token", &["s1"])], None);
         let (view, _) = reg
             .submit("pb", req("kc", "echo hello"), &sessions)
@@ -1519,6 +1563,17 @@ mod tests {
             ExecutionState::OutcomeUnknown,
         )
         .await;
+        // Unknown keeps session isolated: not released, legacy input
+        // refused, next execution cannot bind until lawful recovery.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            sess.managed_execution_id().as_deref(),
+            Some(view.execution_id.as_str())
+        );
+        assert!(sess.write_raw("x").is_err());
+        assert!(reg
+            .submit("pb", req("kc2", "echo next"), &sessions)
+            .is_err());
         let _ = std::fs::remove_dir_all(tmp);
     }
 
@@ -1989,6 +2044,56 @@ mod tests {
             written.lock().unwrap().is_empty(),
             "deadline-expired execution must not write PTY"
         );
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+    #[tokio::test]
+    async fn output_gap_ranges_repeat_unicode_and_p95() {
+        let (reg, sessions, tmp, sess, _) =
+            setup(vec![client("pb", "synthetic-token", &["s1"])], None);
+        let reg = reg.with_test_options(Duration::from_millis(300), 512);
+        let (view, _) = reg
+            .submit("pb", req("kgap", "echo hello"), &sessions)
+            .unwrap();
+        wait_state(&reg, "pb", &view.execution_id, ExecutionState::Running).await;
+        // Two separate evictions -> two explicit gap ranges.
+        sess.inject_output_for_test(&"a".repeat(40_000));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        sess.inject_output_for_test(&"b".repeat(40_000));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        sess.inject_output_for_test("unicode-\u{4e2d}\u{6587}-tail\n");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (events, _) = reg.events("pb", &view.execution_id, 0).unwrap();
+        let gaps: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "output_gap")
+            .filter_map(|e| e.detail.clone())
+            .collect();
+        assert!(gaps.len() >= 2, "expected two gap ranges, got {gaps:?}");
+        assert_ne!(gaps[0], gaps[1]);
+        let out: String = events
+            .iter()
+            .filter(|e| e.kind == "output")
+            .filter_map(|e| e.detail.clone())
+            .collect();
+        assert!(
+            out.contains("unicode-\u{4e2d}\u{6587}-tail"),
+            "unicode tail missing"
+        );
+        // Synthetic p95 for event reads < 500ms.
+        let mut samples = Vec::new();
+        for _ in 0..50 {
+            let t = Instant::now();
+            let _ = reg.events("pb", &view.execution_id, 0).unwrap();
+            samples.push(t.elapsed());
+        }
+        samples.sort();
+        assert!(
+            samples[47] < Duration::from_millis(500),
+            "p95 {:?}",
+            samples[47]
+        );
+        sess.finish_run_for_test(0);
+        wait_state(&reg, "pb", &view.execution_id, ExecutionState::Exited).await;
         let _ = std::fs::remove_dir_all(tmp);
     }
 }
