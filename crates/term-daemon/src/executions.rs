@@ -1934,6 +1934,9 @@ mod tests {
                 .wait_events("pb", &view.execution_id, last, Duration::from_millis(200))
                 .await
                 .unwrap();
+            if let Some(e) = ev.last() {
+                last = e.seq;
+            }
             for e in ev.iter().filter(|e| e.kind == "output") {
                 seen.push_str(e.detail.as_deref().unwrap_or(""));
             }
