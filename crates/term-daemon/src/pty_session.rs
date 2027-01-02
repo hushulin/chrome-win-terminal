@@ -266,6 +266,11 @@ struct SessionInner {
     command_history: VecDeque<CommandHistoryEntry>,
     next_run_id: u64,
     active_run_id: Option<u64>,
+    /// Client that exclusively bound this session via the executions API.
+    managed_by: Option<String>,
+    /// Held from legacy preflight until submission completes, closing the
+    /// race between legacy checks and managed reservation.
+    submit_claim: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -494,8 +499,17 @@ impl PtySession {
 
     /// Raw terminal input from human interacting directly with the visual canvas.
     pub fn write_raw(&self, data: &str) -> Result<(), String> {
-        if lock_recover(&self.inner, "session.write_raw.state").state == CommandState::Exited {
-            return Err("Session has already exited.".to_string());
+        {
+            let guard = lock_recover(&self.inner, "session.write_raw.state");
+            if guard.managed_by.is_some() {
+                return Err(
+                    "Session is managed by an executions client; legacy input is isolated."
+                        .to_string(),
+                );
+            }
+            if guard.state == CommandState::Exited {
+                return Err("Session has already exited.".to_string());
+            }
         }
         let mut writer = lock_recover(&self.writer, "session.write_raw.io");
         writer
@@ -514,6 +528,141 @@ impl PtySession {
             None,
         );
         Ok(())
+    }
+
+    /// Ctrl+C for the executions API owner; bypasses the legacy isolation
+    /// check only, never policy/approval (already decided before running).
+    pub fn interrupt_managed(&self) -> Result<(), String> {
+        if lock_recover(&self.inner, "session.interrupt_managed.state").state
+            == CommandState::Exited
+        {
+            return Err("Session has already exited.".to_string());
+        }
+        let mut writer = lock_recover(&self.writer, "session.interrupt_managed.io");
+        writer
+            .write_all(b"\x03")
+            .and_then(|_| writer.flush())
+            .map_err(|e| format!("PTY write failed: {e}"))
+    }
+
+    fn clear_submit_claim(&self) {
+        lock_recover(&self.inner, "session.clear_submit_claim").submit_claim = false;
+    }
+
+    pub fn managed_by(&self) -> Option<String> {
+        lock_recover(&self.inner, "session.managed_by")
+            .managed_by
+            .clone()
+    }
+
+    /// Atomically bind this session to an executions client and reserve it
+    /// for one execution: requires Idle, unlocked, no legacy submission in
+    /// flight, and no different managing client.
+    pub fn try_bind_managed(&self, client_id: &str) -> Result<SessionSnapshot, String> {
+        let mut guard = lock_recover(&self.inner, "session.try_bind_managed");
+        if let Some(owner) = &guard.managed_by {
+            if owner != client_id {
+                return Err("Session is managed by another executions client.".to_string());
+            }
+        }
+        if guard.state == CommandState::Exited {
+            return Err("Session has already exited.".to_string());
+        }
+        if guard.agent_input_locked {
+            return Err("Agent input is locked by the user.".to_string());
+        }
+        if guard.submit_claim {
+            return Err("A legacy submission is in flight for this session.".to_string());
+        }
+        if guard.state != CommandState::Idle {
+            return Err("Session is not idle.".to_string());
+        }
+        guard.managed_by = Some(client_id.to_string());
+        Ok(guard.snapshot())
+    }
+
+    /// Re-validate after approval, immediately before execution.
+    pub fn managed_still_valid(&self, client_id: &str) -> bool {
+        let guard = lock_recover(&self.inner, "session.managed_still_valid");
+        guard.managed_by.as_deref() == Some(client_id)
+            && guard.state == CommandState::Idle
+            && !guard.agent_input_locked
+            && !guard.submit_claim
+    }
+
+    /// Write a command already classified (and, when required, natively
+    /// approved) by the executions layer. Atomically requires Idle and
+    /// marks Running; returns the history run id for completion tracking.
+    pub async fn run_command_prechecked(
+        &self,
+        command: String,
+        source: String,
+        client_id: &str,
+    ) -> Result<u64, String> {
+        let trimmed = command.trim().to_string();
+        let (shell, run_id) = {
+            let mut guard = lock_recover(&self.inner, "session.run_prechecked.mark");
+            if guard.managed_by.as_deref() != Some(client_id) {
+                return Err("Session is not managed by this client.".to_string());
+            }
+            if guard.state != CommandState::Idle || guard.agent_input_locked || guard.submit_claim {
+                return Err("Session is not idle/unlocked for managed execution.".to_string());
+            }
+            guard.last_command = Some(trimmed.clone());
+            guard.last_exit_code = None;
+            guard.state = CommandState::Running;
+            guard.running_since = Some(Instant::now());
+            guard.clean_recent.clear();
+            guard.clean_recent_total_bytes = 0;
+            guard.clean_recent_truncated = false;
+            let id = guard.record_history_entry(
+                trimmed.clone(),
+                source,
+                Utc::now().to_rfc3339(),
+                None,
+                CommandRunStatus::Running,
+                None,
+            );
+            guard.active_run_id = Some(id);
+            guard.bump_version();
+            (guard.shell, id)
+        };
+        let payload = command_payload(shell, &trimmed);
+        let writer = Arc::clone(&self.writer);
+        let write_result = tokio::task::spawn_blocking(move || {
+            let mut guard = lock_recover(&writer, "session.run_prechecked.write");
+            guard
+                .write_all(payload.as_bytes())
+                .and_then(|_| guard.flush())
+                .map_err(|e| format!("Failed writing command to PTY: {e}"))
+        })
+        .await
+        .map_err(|e| format!("Failed writing command to PTY: {e}"))
+        .and_then(|res| res);
+        if let Err(err) = write_result {
+            let mut guard = lock_recover(&self.inner, "session.run_prechecked.write_err");
+            if guard.state == CommandState::Running {
+                guard.state = CommandState::Idle;
+                guard.running_since = None;
+            }
+            if guard.active_run_id == Some(run_id) {
+                guard.finish_active_run(None);
+            }
+            guard.bump_version();
+            return Err(err);
+        }
+        self.push_snapshot();
+        Ok(run_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_run_for_test(&self, exit_code: i32) {
+        let mut guard = lock_recover(&self.inner, "session.finish_for_test");
+        guard.last_exit_code = Some(exit_code);
+        guard.finish_active_run(Some(exit_code));
+        guard.state = CommandState::Idle;
+        guard.running_since = None;
+        guard.bump_version();
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
@@ -566,7 +715,17 @@ impl PtySession {
         }
 
         let (session_id, owner, title, cwd, locked, exited, shell) = {
-            let guard = lock_recover(&self.inner, "session.run_command.preflight");
+            let mut guard = lock_recover(&self.inner, "session.run_command.preflight");
+            if guard.managed_by.is_some() {
+                return Err(
+                    "Session is managed by an executions client; legacy submission is isolated."
+                        .to_string(),
+                );
+            }
+            if guard.submit_claim {
+                return Err("Another submission is in flight for this session.".to_string());
+            }
+            guard.submit_claim = true;
             (
                 guard.id.clone(),
                 guard.owner.clone(),
@@ -579,9 +738,11 @@ impl PtySession {
         };
 
         if exited {
+            self.clear_submit_claim();
             return Err("Session has already exited.".to_string());
         }
         if locked {
+            self.clear_submit_claim();
             return Err("Agent input is locked by the user. Unlock Agent Mode first.".to_string());
         }
 
@@ -615,6 +776,7 @@ impl PtySession {
                 let msg = format!("Blocked by security policy [{rule}]: {}", decision.reason);
                 let _ = self.tx.send(ServerMessage::Snapshot { snapshot: snap });
                 self.send_notice("error", "blocked", msg.clone(), None);
+                self.clear_submit_claim();
                 return Err(msg);
             }
             RiskLevel::NeedsApproval => {
@@ -680,6 +842,7 @@ impl PtySession {
                         "High-risk command denied in native approval dialog.".to_string(),
                         None,
                     );
+                    self.clear_submit_claim();
                     return Err("Command denied by native Windows approval dialog.".to_string());
                 }
 
@@ -759,8 +922,10 @@ impl PtySession {
                 guard.snapshot()
             };
             let _ = self.tx.send(ServerMessage::Snapshot { snapshot: snap });
+            self.clear_submit_claim();
             return Err(err);
         }
+        self.clear_submit_claim();
 
         let snap = self.snapshot();
         let _ = self.tx.send(ServerMessage::Snapshot {
@@ -913,6 +1078,8 @@ impl SessionManager {
             command_history: VecDeque::new(),
             next_run_id: 1,
             active_run_id: None,
+            managed_by: None,
+            submit_claim: false,
         }));
 
         spawn_pty_reader(reader, Arc::clone(&inner), tx.clone());
@@ -1295,6 +1462,8 @@ pub(crate) mod tests {
             command_history: VecDeque::new(),
             next_run_id: 1,
             active_run_id: None,
+            managed_by: None,
+            submit_claim: false,
         }));
 
         let session = Arc::new(PtySession {

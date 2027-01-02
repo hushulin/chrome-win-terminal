@@ -12,6 +12,7 @@ use term_core::PolicyDecision;
 #[derive(Clone)]
 pub struct AuditLogger {
     path: PathBuf,
+    dir: PathBuf,
     headless_deny: bool,
 }
 
@@ -35,6 +36,7 @@ impl AuditLogger {
     pub fn new(state_dir: PathBuf, headless_deny: bool) -> Self {
         let _ = fs::create_dir_all(&state_dir);
         Self {
+            dir: state_dir.clone(),
             path: state_dir.join("audit.jsonl"),
             headless_deny,
         }
@@ -70,6 +72,23 @@ impl AuditLogger {
                 .create(true)
                 .append(true)
                 .open(&self.path)
+            {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    }
+
+    /// Append one executions-lifecycle record (bounded, no credentials,
+    /// no command text) to executions.jsonl beside audit.jsonl.
+    pub fn log_execution(&self, record: &serde_json::Value) {
+        if let Ok(line) = serde_json::to_string(record) {
+            if line.len() > 4096 {
+                return;
+            }
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.dir.join("executions.jsonl"))
             {
                 let _ = writeln!(f, "{line}");
             }

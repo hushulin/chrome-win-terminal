@@ -1,10 +1,12 @@
 mod approval;
 mod auth;
+mod executions;
 mod pty_session;
 mod routes;
 
 use crate::approval::AuditLogger;
 use crate::auth::AuthConfig;
+use crate::executions::ExecutionRegistry;
 use crate::pty_session::SessionManager;
 use crate::routes::AppState;
 use std::fs;
@@ -125,6 +127,9 @@ async fn main() {
     let _ = fs::remove_file(dir.join("token"));
 
     let audit = AuditLogger::new(dir.clone(), args.headless_deny);
+    // Executions API is default-closed in production: no clients are
+    // provisioned here. Enabling it requires a separate approval.
+    let executions = ExecutionRegistry::disabled(audit.clone());
     let sessions = SessionManager::new(dir.clone(), args.default_cwd.clone(), audit);
 
     // Bootstrap one persistent initial session so the Chrome UI opens directly into a live shell.
@@ -137,6 +142,7 @@ async fn main() {
         auth: AuthConfig,
         sessions,
         web_dir: args.web_dir,
+        executions,
     });
 
     let app = routes::router(state);
