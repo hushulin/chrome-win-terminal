@@ -472,6 +472,8 @@ impl PtyResizer for Box<dyn MasterPty + Send> {
 }
 
 pub struct PtySession {
+    // Immutable once published, including between managed executions.
+    dedicated: bool,
     inner: Arc<Mutex<SessionInner>>,
     master: Arc<Mutex<Box<dyn PtyResizer>>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
@@ -486,6 +488,17 @@ pub struct PtySession {
 }
 
 impl PtySession {
+    pub(crate) fn is_dedicated(&self) -> bool {
+        self.dedicated
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dedicate_mock(session: &mut Arc<Self>) {
+        Arc::get_mut(session)
+            .expect("unpublished fixture")
+            .dedicated = true;
+    }
+
     pub fn snapshot(&self) -> SessionSnapshot {
         lock_recover(&self.inner, "session.snapshot").snapshot()
     }
@@ -1145,7 +1158,11 @@ impl SessionManager {
         let owner_filter = owner.map(str::trim).filter(|s| !s.is_empty());
         let sessions: Vec<Arc<PtySession>> = {
             let guard = lock_recover(&self.sessions, "session_manager.list");
-            guard.values().cloned().collect()
+            guard
+                .values()
+                .filter(|s| !s.is_dedicated())
+                .cloned()
+                .collect()
         };
         let mut items: Vec<SessionSnapshot> = sessions
             .iter()
@@ -1161,14 +1178,59 @@ impl SessionManager {
         lock_recover(&self.sessions, "session_manager.insert_for_test").insert(id, session);
     }
 
+    /// Publish only a preallocated dedicated session. The map lock serializes
+    /// fresh-name reservation with ordinary session insertion and removal.
+    pub(crate) fn publish_dedicated(
+        &self,
+        session: &Arc<PtySession>,
+        anchor: Option<&Arc<PtySession>>,
+    ) -> bool {
+        let target = session.snapshot();
+        let mut map = lock_recover(&self.sessions, "session_manager.publish_dedicated");
+        if !session.is_dedicated()
+            || map.contains_key(&target.id)
+            || target.state != CommandState::Idle
+            || target.agent_input_locked
+        {
+            return false;
+        }
+        if let Some(existing) = anchor {
+            let snap = existing.snapshot();
+            if existing.is_dedicated()
+                || snap.owner != target.owner
+                || snap.state == CommandState::Exited
+                || !map
+                    .get(&snap.id)
+                    .is_some_and(|live| Arc::ptr_eq(existing, live))
+            {
+                return false;
+            }
+        } else if map.values().any(|s| s.snapshot().owner == target.owner) {
+            return false;
+        }
+        map.insert(target.id, Arc::clone(session));
+        true
+    }
+
+    /// Legacy REST and WS must not acquire a dedicated handle, even when idle.
     pub fn get(&self, id: &str) -> Option<Arc<PtySession>> {
+        self.get_for_execution(id).filter(|s| !s.is_dedicated())
+    }
+
+    pub(crate) fn get_for_execution(&self, id: &str) -> Option<Arc<PtySession>> {
         lock_recover(&self.sessions, "session_manager.get")
             .get(id)
             .cloned()
     }
 
     pub fn remove(&self, id: &str) -> bool {
-        let removed = lock_recover(&self.sessions, "session_manager.remove").remove(id);
+        let removed = {
+            let mut map = lock_recover(&self.sessions, "session_manager.remove");
+            if map.get(id).is_some_and(|s| s.is_dedicated()) {
+                return false;
+            }
+            map.remove(id)
+        };
         if let Some(sess) = removed {
             sess.kill();
             true
@@ -1260,6 +1322,7 @@ impl SessionManager {
         spawn_pty_reader(reader, Arc::clone(&inner), tx.clone());
 
         let session = Arc::new(PtySession {
+            dedicated: false,
             inner,
             master: Arc::new(Mutex::new(Box::new(pair.master))),
             writer: Arc::new(Mutex::new(writer)),
@@ -1656,6 +1719,7 @@ pub(crate) mod tests {
         }));
 
         let session = Arc::new(PtySession {
+            dedicated: false,
             inner,
             master: Arc::new(Mutex::new(Box::new(MockMaster))),
             writer: Arc::new(Mutex::new(Box::new(SharedVecWriter(Arc::clone(&written))))),

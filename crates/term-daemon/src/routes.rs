@@ -87,6 +87,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/sessions/:id/interrupt", post(interrupt_session))
         .route("/api/sessions/:id/resize", post(resize_session))
         .route("/api/sessions/:id/lock", post(lock_session))
+        .route("/api/execution-bindings", post(bind_execution))
         .route("/api/executions", post(submit_execution))
         .route("/api/executions/:id", get(get_execution))
         .route("/api/executions/:id/events", get(get_execution_events))
@@ -412,6 +413,21 @@ fn execution_client(state: &AppState, headers: &HeaderMap) -> Result<String, Res
         )
             .into_response()
     })
+}
+
+async fn bind_execution(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::executions::bindings::Request>,
+) -> Response {
+    let client = match execution_client(&state, &headers) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match state.executions.bind(&client, req, &state.sessions) {
+        Ok(binding) => Json(binding).into_response(),
+        Err((status, error)) => (status, Json(ApiError { error })).into_response(),
+    }
 }
 
 async fn submit_execution(
@@ -786,6 +802,18 @@ mod tests {
             executions,
         });
         (state, tmp_dir, audit)
+    }
+
+    #[tokio::test]
+    async fn binding_route_is_disabled_by_default() {
+        let (state, tmp, _) = build_test_state();
+        let request = crate::executions::bindings::Request::Create {
+            startup_key: "fixture".into(),
+        };
+        let response = bind_execution(State(state.clone()), HeaderMap::new(), Json(request)).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(state.sessions.list().is_empty());
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]

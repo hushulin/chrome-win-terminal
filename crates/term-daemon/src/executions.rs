@@ -7,6 +7,8 @@
 //! blocked, NeedsApproval still requires the native dialog, and a
 //! cancelled/expired approval never executes.
 
+pub(crate) mod bindings;
+
 use crate::approval::AuditLogger;
 use crate::command_policy::classify_submission;
 use crate::pty_session::{PrecheckedError, PtySession, SessionManager};
@@ -141,6 +143,8 @@ impl Execution {
 
 #[derive(Deserialize)]
 pub struct SubmitReq {
+    #[serde(default)]
+    pub binding_id: Option<String>,
     pub idempotency_key: String,
     pub session_id: String,
     pub command: String,
@@ -179,6 +183,7 @@ impl Inner {
 
 #[derive(Clone)]
 pub struct ExecutionRegistry {
+    bindings: Arc<Mutex<bindings::Pool>>,
     clients: Arc<Vec<ClientGrant>>,
     inner: Arc<Mutex<Inner>>,
     audit: AuditLogger,
@@ -291,6 +296,7 @@ impl ExecutionRegistry {
     /// Production default: no clients, interface closed.
     pub fn disabled(audit: AuditLogger) -> Self {
         Self {
+            bindings: Default::default(),
             clients: Arc::new(Vec::new()),
             inner: Arc::new(Mutex::new(Inner::new())),
             audit,
@@ -311,6 +317,7 @@ impl ExecutionRegistry {
         journal_path: Option<PathBuf>,
     ) -> Self {
         let reg = Self {
+            bindings: Default::default(),
             clients: Arc::new(clients),
             inner: Arc::new(Mutex::new(Inner::new())),
             audit,
@@ -776,8 +783,9 @@ impl ExecutionRegistry {
             ));
         }
         let session = sessions
-            .get(&req.session_id)
+            .get_for_execution(&req.session_id)
             .ok_or((StatusCode::NOT_FOUND, "session not found".into()))?;
+        self.check_binding(client_id, &req, &session, sessions)?;
         let timeout_secs = req.timeout_secs.unwrap_or(300).clamp(1, 3600);
         let approval_expiry_secs = req.approval_expiry_secs.unwrap_or(300).clamp(1, 3600);
         let hash = payload_hash(&[
@@ -788,6 +796,12 @@ impl ExecutionRegistry {
             &timeout_secs.to_string(),
             &approval_expiry_secs.to_string(),
         ]);
+
+        // Preserve unbound journal hashes. Bound requests also pin the binding.
+        let hash = match &req.binding_id {
+            Some(id) => payload_hash(&[&hash, id]),
+            None => hash,
+        };
 
         // One critical section for the whole reservation: idempotency,
         // session ownership (bound to this execution id), and the
@@ -1347,7 +1361,7 @@ impl ExecutionRegistry {
             // Pre-claim: terminal now; an in-flight approval
             // re-validates and will not execute even if later approved.
             self.transition(id, ExecutionState::Cancelled, None, None, None);
-        } else if let Some(session) = sessions.get(&session_id) {
+        } else if let Some(session) = sessions.get_for_execution(&session_id) {
             let _ = session.interrupt_managed(id);
         }
         self.get(client_id, id)
@@ -1376,7 +1390,7 @@ mod tests {
     use term_core::ShellKind;
 
     #[allow(clippy::type_complexity)]
-    fn setup(
+    pub(super) fn setup(
         clients: Vec<ClientGrant>,
         journal: Option<PathBuf>,
     ) -> (
@@ -1419,7 +1433,7 @@ mod tests {
         (reg, sessions, tmp, sess, written)
     }
 
-    fn client(id: &str, token: &str, sessions: &[&str]) -> ClientGrant {
+    pub(super) fn client(id: &str, token: &str, sessions: &[&str]) -> ClientGrant {
         ClientGrant {
             client_id: id.into(),
             token: token.into(),
@@ -1427,8 +1441,9 @@ mod tests {
         }
     }
 
-    fn req(key: &str, command: &str) -> SubmitReq {
+    pub(super) fn req(key: &str, command: &str) -> SubmitReq {
         SubmitReq {
+            binding_id: None,
             idempotency_key: key.into(),
             session_id: "s1".into(),
             command: command.into(),
@@ -1438,7 +1453,7 @@ mod tests {
         }
     }
 
-    async fn wait_state(
+    pub(super) async fn wait_state(
         reg: &ExecutionRegistry,
         client: &str,
         id: &str,
