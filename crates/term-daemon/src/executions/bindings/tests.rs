@@ -3,7 +3,7 @@ use crate::executions::tests::{client, req, setup, wait_state};
 use crate::pty_session::tests::build_mock_session_with_owner;
 use term_core::ShellKind;
 
-fn provision(
+pub(in crate::executions) fn provision(
     reg: &ExecutionRegistry,
     client: &str,
     id: &str,
@@ -25,7 +25,7 @@ fn provision(
     written
 }
 
-fn fresh(key: &str) -> Request {
+pub(in crate::executions) fn fresh(key: &str) -> Request {
     Request::Create {
         startup_key: key.into(),
     }

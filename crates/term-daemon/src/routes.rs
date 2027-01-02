@@ -433,11 +433,24 @@ async fn bind_execution(
 async fn submit_execution(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(req): Json<SubmitReq>,
+    parsed: Result<Json<SubmitReq>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let client = match execution_client(&state, &headers) {
         Ok(c) => c,
         Err(resp) => return resp,
+    };
+    // Do not echo rejected enum values, patterns or paths in parse errors.
+    let Json(req) = match parsed {
+        Ok(body) => body,
+        Err(e) => {
+            return (
+                e.status(),
+                Json(ApiError {
+                    error: "invalid execution payload".into(),
+                }),
+            )
+                .into_response()
+        }
     };
     match state.executions.submit(&client, req, &state.sessions) {
         Ok((view, created)) => {
