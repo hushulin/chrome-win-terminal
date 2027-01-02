@@ -1920,12 +1920,21 @@ mod tests {
             .unwrap();
         wait_state(&reg, "pb", &view.execution_id, ExecutionState::Running).await;
         sess.inject_output_for_test("chunk-one\n");
-        let (events, gap) = reg
-            .wait_events("pb", &view.execution_id, 0, Duration::from_secs(2))
-            .await
-            .unwrap();
-        assert!(!gap);
-        let last = events.last().unwrap().seq;
+        let mut last = 0;
+        for _ in 0..50 {
+            let (events, gap) = reg
+                .wait_events("pb", &view.execution_id, last, Duration::from_millis(200))
+                .await
+                .unwrap();
+            assert!(!gap);
+            if let Some(e) = events.iter().find(|e| e.kind == "output") {
+                last = e.seq;
+                break;
+            }
+            if let Some(e) = events.last() {
+                last = e.seq;
+            }
+        }
         sess.inject_output_for_test("chunk-two\n");
         // Resume after last seq: only newer events, output not duplicated.
         let mut seen = String::new();
