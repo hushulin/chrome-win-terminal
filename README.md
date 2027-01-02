@@ -96,3 +96,31 @@ only while a session is unmanaged; while managed it returns `409`
 by design and remains an activation gate. Lifecycle audit
 (no credentials, no command text) goes to `executions.jsonl` beside
 `audit.jsonl`.
+
+### Named execution bindings (contract fixture only)
+
+`POST /api/execution-bindings` uses the executions client authentication gate.
+Production has no clients or dedicated slots. Only tests provision mock PTYs.
+A concrete, exclusive session grant and a matching preallocated slot are both
+required. A browser owner label never grants access.
+
+- `{"mode":"attach","instance_name":"Eric","startup_key":"run-1"}` selects a
+  slot pinned to an existing live anchor. It never borrows the anchor PTY.
+- `{"mode":"create","startup_key":"run-2"}` publishes a fresh, preallocated
+  mock session with a generated owner. A name collision fails without insertion.
+- `{"mode":"resume","binding_id":"…","instance_id":"…","session_id":"…"}`
+  validates the receipt against the original session objects and client.
+
+Names and startup keys are case-sensitive ASCII identifiers (1–64 characters,
+alphanumeric first, then alphanumeric, hyphen or underscore). The instance
+name `default` is reserved in any case. Identical client/startup requests
+return the same receipt. Changing the request under a used key returns 409.
+Receipts contain the three resume fields plus `instance_name` and `client_id`.
+Use the returned `binding_id` alongside `session_id` on execution submission.
+Existing unbound grants retain their original protocol and approval checks.
+
+Bindings last only for the current registry lifetime. Missing PTY, replaced
+anchor or lost receipt requires explicit recovery (410). Never retry resume as
+create. Dedicated PTYs are hidden from legacy list, lookup, WS and deletion even
+between executions. The original UI anchor remains visible. Durable recovery,
+real allocation and credential provisioning require separate review before activation.
