@@ -8,6 +8,7 @@
 //! cancelled/expired approval never executes.
 
 pub(crate) mod bindings;
+mod search;
 
 use crate::approval::AuditLogger;
 use crate::command_policy::classify_submission;
@@ -141,13 +142,23 @@ impl Execution {
     }
 }
 
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SubmitReq {
     #[serde(default)]
     pub binding_id: Option<String>,
     pub idempotency_key: String,
     pub session_id: String,
-    pub command: String,
+    #[serde(default, deserialize_with = "present")]
+    pub command: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    operation: Option<search::Query>,
     #[serde(default)]
     pub turn_ref: Option<String>,
     #[serde(default)]
@@ -184,6 +195,7 @@ impl Inner {
 #[derive(Clone)]
 pub struct ExecutionRegistry {
     bindings: Arc<Mutex<bindings::Pool>>,
+    search_root: Option<Arc<search::Root>>,
     clients: Arc<Vec<ClientGrant>>,
     inner: Arc<Mutex<Inner>>,
     audit: AuditLogger,
@@ -297,6 +309,7 @@ impl ExecutionRegistry {
     pub fn disabled(audit: AuditLogger) -> Self {
         Self {
             bindings: Default::default(),
+            search_root: None,
             clients: Arc::new(Vec::new()),
             inner: Arc::new(Mutex::new(Inner::new())),
             audit,
@@ -318,6 +331,7 @@ impl ExecutionRegistry {
     ) -> Self {
         let reg = Self {
             bindings: Default::default(),
+            search_root: None,
             clients: Arc::new(clients),
             inner: Arc::new(Mutex::new(Inner::new())),
             audit,
@@ -684,6 +698,12 @@ impl ExecutionRegistry {
         if exec.state.is_terminal() {
             return false; // terminal published exactly once
         }
+        let (state, exit_code, detail) =
+            if state == ExecutionState::Exited && !exec.submit_claimed && exec.cancel_requested {
+                (ExecutionState::Cancelled, None, None)
+            } else {
+                (state, exit_code, detail)
+            };
         let mut candidate = exec.clone();
         candidate.state = state;
         if exit_code.is_some() {
@@ -767,7 +787,12 @@ impl ExecutionRegistry {
         // Total deadline fixed at original receipt: reservation,
         // journal commit, scheduling, approval and gate waits count.
         let received_at = Instant::now();
-        if req.command.trim().is_empty() || req.command.len() > MAX_COMMAND_BYTES {
+        if req.command.is_some() == req.operation.is_some()
+            || req
+                .command
+                .as_ref()
+                .is_some_and(|c| c.trim().is_empty() || c.len() > MAX_COMMAND_BYTES)
+        {
             return Err((StatusCode::BAD_REQUEST, "command empty or too large".into()));
         }
         if req.idempotency_key.is_empty() || req.idempotency_key.len() > 128 {
@@ -786,17 +811,30 @@ impl ExecutionRegistry {
             .get_for_execution(&req.session_id)
             .ok_or((StatusCode::NOT_FOUND, "session not found".into()))?;
         self.check_binding(client_id, &req, &session, sessions)?;
-        let timeout_secs = req.timeout_secs.unwrap_or(300).clamp(1, 3600);
+        let action = match &req.operation {
+            Some(q) => search::Action::prepare(self, client_id, &req, q)?,
+            None => search::Action::Shell(req.command.clone().expect("exclusive command")),
+        };
+        let timeout_secs = if req.operation.is_some() {
+            req.timeout_secs.unwrap_or(5).clamp(1, 15)
+        } else {
+            req.timeout_secs.unwrap_or(300).clamp(1, 3600)
+        };
         let approval_expiry_secs = req.approval_expiry_secs.unwrap_or(300).clamp(1, 3600);
         let hash = payload_hash(&[
             client_id,
             &req.session_id,
-            &req.command,
+            &action.identity(),
             req.turn_ref.as_deref().unwrap_or(""),
             &timeout_secs.to_string(),
             &approval_expiry_secs.to_string(),
         ]);
 
+        let hash = if req.operation.is_some() {
+            payload_hash(&["operation-v1", &hash])
+        } else {
+            hash
+        };
         // Preserve unbound journal hashes. Bound requests also pin the binding.
         let hash = match &req.binding_id {
             Some(id) => payload_hash(&[&hash, id]),
@@ -900,7 +938,7 @@ impl ExecutionRegistry {
             (view, id)
         };
         let reg = self.clone();
-        let command = req.command.clone();
+        let command = action;
         tokio::spawn(async move {
             reg.drive(
                 id,
@@ -918,7 +956,7 @@ impl ExecutionRegistry {
         &self,
         id: String,
         session: Arc<PtySession>,
-        command: String,
+        command: search::Action,
         deadline: Instant,
         approval_expiry_secs: u64,
     ) {
@@ -946,7 +984,7 @@ impl ExecutionRegistry {
         &self,
         id: &str,
         session: &Arc<PtySession>,
-        command: String,
+        command: search::Action,
         deadline: Instant,
         approval_expiry_secs: u64,
     ) {
@@ -961,7 +999,14 @@ impl ExecutionRegistry {
         if !self.transition(&id, ExecutionState::Classifying, None, None, None) {
             return;
         }
-        let decision = classify_submission(&command, snap.shell);
+        let action = command;
+        let (command, decision) = match &action {
+            search::Action::Shell(raw) => (raw.clone(), classify_submission(raw, snap.shell)),
+            search::Action::Search(q, _) => (
+                format!("search_text v1 (counts only) execution {id}"),
+                q.policy(),
+            ),
+        };
         let rule = decision.matched_rule.clone();
         match decision.level {
             RiskLevel::Blocked => {
@@ -1062,6 +1107,10 @@ impl ExecutionRegistry {
                 rule,
                 Some("total deadline exceeded before PTY write; not executed".into()),
             );
+            return;
+        }
+        if let search::Action::Search(query, root) = action {
+            self.drive_search(&id, session, query, root, deadline).await;
             return;
         }
         // Re-validate after approval: cancelled/expired/locked/busy never runs.
@@ -1446,7 +1495,8 @@ mod tests {
             binding_id: None,
             idempotency_key: key.into(),
             session_id: "s1".into(),
-            command: command.into(),
+            command: Some(command.into()),
+            operation: None,
             turn_ref: Some("turn-1".into()),
             timeout_secs: Some(30),
             approval_expiry_secs: Some(30),

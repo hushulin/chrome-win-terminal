@@ -24,7 +24,7 @@ pub(crate) enum Request {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct Binding {
-    binding_id: String,
+    pub(super) binding_id: String,
     instance_id: String,
     instance_name: String,
     session_id: String,
@@ -253,4 +253,4 @@ impl ExecutionRegistry {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

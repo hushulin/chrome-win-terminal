@@ -125,6 +125,16 @@ pub fn evaluate_command(command: &str) -> PolicyDecision {
 /// narrow classification for confirmed read-only semantics, NOT a general
 /// shell-safety proof. Anything unrecognized keeps the original gate.
 pub fn evaluate_command_in_shell(command: &str, shell: Option<ShellKind>) -> PolicyDecision {
+    evaluate(command, shell, false)
+}
+
+/// Only for a typed pattern consumed directly by a non-shell matcher.
+/// Retain every non-pipeline rule, including credentials and destructive text.
+pub fn evaluate_search_pattern(pattern: &str) -> PolicyDecision {
+    evaluate(pattern, None, true)
+}
+
+fn evaluate(command: &str, shell: Option<ShellKind>, pattern_only: bool) -> PolicyDecision {
     let normalized = normalize_command(command);
 
     if normalized.is_empty() {
@@ -178,6 +188,9 @@ pub fn evaluate_command_in_shell(command: &str, shell: Option<ShellKind>) -> Pol
 
     for rule in RULES {
         for needle in rule.needles {
+            if pattern_only && needle.starts_with("| ") {
+                continue;
+            }
             let view = if needle.starts_with("| ") {
                 pipe_view
             } else {

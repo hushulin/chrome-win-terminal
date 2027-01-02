@@ -124,3 +124,30 @@ anchor or lost receipt requires explicit recovery (410). Never retry resume as
 create. Dedicated PTYs are hidden from legacy list, lookup, WS and deletion even
 between executions. The original UI anchor remains visible. Durable recovery,
 real allocation and credential provisioning require separate review before activation.
+
+### Synthetic search contract (disabled in production)
+
+The executions endpoint accepts either the existing command or a versioned
+operation. For example, the test fixture supplies a concrete client, dedicated
+session, binding and one pre-opened synthetic file under the logical root
+`docs`. The operation field can contain
+
+```json
+{"version":1,"kind":"search_text","root_id":"docs","relative_path":"示例 file.txt","pattern":"ACP|sh","match_mode":"regex","first":2}
+```
+
+The terminal state event carries a JSON detail with one-based line numbers,
+the returned count and a `more` flag. Zero matches is a successful search.
+Literal mode uses case-sensitive substring matching. Regex mode supports
+only up to eight alternatives of letters, numbers, spaces, underscores and
+hyphens. Bounds are 256 pattern bytes, 1–32 returned lines, 1 MiB of UTF-8
+input, 16 KiB per line and a 15-second maximum deadline. Use opaque, nonsecret
+idempotency and turn identifiers as these are journaled. No file contents,
+raw patterns or file names are included in search results or audit summaries.
+
+The name selects an exact granted file. No request path is opened or resolved.
+Tests create a new file, retain its handle and reject multiple links and
+Windows reparse attributes. No shell fallback or PTY input is available for
+this operation. Timeouts bound reporting; an in-flight OS read may outlast
+cancellation. Production root provisioning, directory traversal, filesystem
+trust and disclosure review remain out of scope. Even counts reveal information.
