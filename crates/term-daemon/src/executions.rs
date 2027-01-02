@@ -1069,13 +1069,6 @@ impl ExecutionRegistry {
             return;
         }
 
-        if !self.transition(&id, ExecutionState::Running, None, rule.clone(), None) {
-            // Running was not durably committed, so it was not
-            // published and the PTY is never written. The execution
-            // remains at its last persisted state with journal_error;
-            // recovery marks it outcome_unknown. No blind retry.
-            return;
-        }
         let run_id = match session
             .run_command_prechecked(command.clone(), source, &client_id, &id)
             .await
@@ -1097,6 +1090,13 @@ impl ExecutionRegistry {
                 return;
             }
         };
+        // Publish Running only after the PTY write is proven, so
+        // observers never act on a run that has not started. A crash
+        // before this commit recovers the last persisted non-terminal
+        // state as outcome_unknown; never blindly replayed.
+        if !self.transition(&id, ExecutionState::Running, None, rule.clone(), None) {
+            return;
+        }
 
         let mut interrupt_sent_at: Option<Instant> = None;
         let mut emitted_output_bytes: u64 = 0;
