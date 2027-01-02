@@ -86,6 +86,13 @@ sequential commit (append + sync, with bounded compaction) succeeds;
 a corrupt/out-of-order/unreadable journal or a failed commit stops new
 work explicitly (`503` / `journal_error`) instead of treating the
 ledger as empty. Session ownership is bound to one execution id, so a
-previous execution's cancel can never interrupt the next. Lifecycle audit
+previous execution's cancel can never interrupt the next. All PTY
+writes and ownership transitions (bind/release/interrupt/prechecked
+submit) share one IO gate, so an ownership check and its write are a
+single timing: a cancel after submit claim but before the payload
+write refuses the late write, and a late interrupt cannot land on
+the next execution. Controller freeze/release (`/lock`) is available
+only while a session is unmanaged; while managed it returns `409`
+by design and remains an activation gate. Lifecycle audit
 (no credentials, no command text) goes to `executions.jsonl` beside
 `audit.jsonl`.

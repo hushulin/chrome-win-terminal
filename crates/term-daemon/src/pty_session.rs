@@ -270,6 +270,9 @@ struct SessionInner {
     /// API. Ownership is per-execution, not per-client: a previous
     /// execution's cancel/interrupt can never touch the next one.
     managed_by: Option<ManagedOwner>,
+    /// Execution cancelled after submit claim but before the PTY
+    /// payload write; its late prechecked write must be refused.
+    managed_cancelled: Option<String>,
     /// Held from legacy preflight until submission completes, closing the
     /// race between legacy checks and managed reservation.
     submit_claim: bool,
@@ -467,6 +470,11 @@ pub struct PtySession {
     inner: Arc<Mutex<SessionInner>>,
     master: Arc<Mutex<Box<dyn PtyResizer>>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// Serializes every PTY write with managed-ownership transitions
+    /// (bind/release/interrupt/prechecked submit) so an ownership
+    /// check and its IO are one controlled timing. Lock order:
+    /// io_gate -> inner -> writer.
+    io_gate: Arc<Mutex<()>>,
     child: Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>>,
     tx: broadcast::Sender<ServerMessage>,
     audit: AuditLogger,
@@ -516,6 +524,7 @@ impl PtySession {
 
     /// Raw terminal input from human interacting directly with the visual canvas.
     pub fn write_raw(&self, data: &str) -> Result<(), String> {
+        let _gate = lock_recover(&self.io_gate, "session.write_raw.gate");
         {
             let guard = lock_recover(&self.inner, "session.write_raw.state");
             if guard.managed_by.is_some() {
@@ -552,8 +561,12 @@ impl PtySession {
     /// id is rejected, so cancelling a previous execution cannot
     /// interrupt the next one.
     pub fn interrupt_managed(&self, execution_id: &str) -> Result<(), String> {
-        {
-            let guard = lock_recover(&self.inner, "session.interrupt_managed.state");
+        // Ownership check and Ctrl+C write are one gated timing:
+        // bind/release/prechecked-submit cannot interleave, so a late
+        // interrupt can never land on the next execution.
+        let _gate = lock_recover(&self.io_gate, "session.interrupt_managed.gate");
+        let running = {
+            let mut guard = lock_recover(&self.inner, "session.interrupt_managed.state");
             if guard.state == CommandState::Exited {
                 return Err("Session has already exited.".to_string());
             }
@@ -561,6 +574,18 @@ impl PtySession {
                 Some(owner) if owner.execution_id == execution_id => {}
                 _ => return Err("Session is not owned by this execution.".to_string()),
             }
+            if guard.state == CommandState::Idle {
+                // Claimed but payload not yet written: record the
+                // cancellation so the late prechecked write is
+                // refused instead of executing after the cancel.
+                guard.managed_cancelled = Some(execution_id.to_string());
+                false
+            } else {
+                true
+            }
+        };
+        if !running {
+            return Ok(());
         }
         let mut writer = lock_recover(&self.writer, "session.interrupt_managed.io");
         writer
@@ -592,10 +617,14 @@ impl PtySession {
     /// only invoked by the executions layer at a proven terminal state
     /// (or a submit that never persisted), never by legacy callers.
     pub fn release_managed(&self, execution_id: &str) -> bool {
+        let _gate = lock_recover(&self.io_gate, "session.release_managed.gate");
         let mut guard = lock_recover(&self.inner, "session.release_managed");
         match &guard.managed_by {
             Some(owner) if owner.execution_id == execution_id => {
                 guard.managed_by = None;
+                if guard.managed_cancelled.as_deref() == Some(execution_id) {
+                    guard.managed_cancelled = None;
+                }
                 true
             }
             _ => false,
@@ -610,6 +639,7 @@ impl PtySession {
         client_id: &str,
         execution_id: &str,
     ) -> Result<SessionSnapshot, String> {
+        let _gate = lock_recover(&self.io_gate, "session.try_bind_managed.gate");
         let mut guard = lock_recover(&self.inner, "session.try_bind_managed");
         if let Some(owner) = &guard.managed_by {
             if owner.execution_id != execution_id {
@@ -629,6 +659,7 @@ impl PtySession {
         if guard.state != CommandState::Idle {
             return Err("Session is not idle.".to_string());
         }
+        guard.managed_cancelled = None;
         guard.managed_by = Some(ManagedOwner {
             client_id: client_id.to_string(),
             execution_id: execution_id.to_string(),
@@ -658,70 +689,94 @@ impl PtySession {
         client_id: &str,
         execution_id: &str,
     ) -> Result<u64, PrecheckedError> {
-        let trimmed = command.trim().to_string();
-        let (shell, run_id) = {
-            let mut guard = lock_recover(&self.inner, "session.run_prechecked.mark");
-            if !guard
-                .managed_by
-                .as_ref()
-                .is_some_and(|o| o.client_id == client_id && o.execution_id == execution_id)
-            {
-                return Err(PrecheckedError::NotExecuted(
-                    "Session is not owned by this execution.".to_string(),
-                ));
-            }
-            if guard.state != CommandState::Idle || guard.agent_input_locked || guard.submit_claim {
-                return Err(PrecheckedError::NotExecuted(
-                    "Session is not idle/unlocked for managed execution.".to_string(),
-                ));
-            }
-            guard.last_command = Some(trimmed.clone());
-            guard.last_exit_code = None;
-            guard.state = CommandState::Running;
-            guard.running_since = Some(Instant::now());
-            guard.clean_recent.clear();
-            guard.clean_recent_total_bytes = 0;
-            guard.clean_recent_truncated = false;
-            let id = guard.record_history_entry(
-                trimmed.clone(),
-                source,
-                Utc::now().to_rfc3339(),
-                None,
-                CommandRunStatus::Running,
-                None,
-            );
-            guard.active_run_id = Some(id);
-            guard.bump_version();
-            (guard.shell, id)
-        };
-        let payload = command_payload(shell, &trimmed);
+        // Mark-Running and the payload write are one gated timing
+        // with interrupt/bind/release: a cancel either records
+        // managed_cancelled first (write refused, never executes)
+        // or waits for the gate and interrupts the running command.
+        let inner = Arc::clone(&self.inner);
         let writer = Arc::clone(&self.writer);
-        let write_result = tokio::task::spawn_blocking(move || {
-            let mut guard = lock_recover(&writer, "session.run_prechecked.write");
-            guard
-                .write_all(payload.as_bytes())
-                .and_then(|_| guard.flush())
-                .map_err(|e| format!("Failed writing command to PTY: {e}"))
+        let gate = Arc::clone(&self.io_gate);
+        let client_id = client_id.to_string();
+        let execution_id = execution_id.to_string();
+        let result = tokio::task::spawn_blocking(move || {
+            let _gate = lock_recover(&gate, "session.run_prechecked.gate");
+            let trimmed = command.trim().to_string();
+            let (shell, run_id) = {
+                let mut guard = lock_recover(&inner, "session.run_prechecked.mark");
+                if !guard
+                    .managed_by
+                    .as_ref()
+                    .is_some_and(|o| o.client_id == client_id && o.execution_id == execution_id)
+                {
+                    return Err(PrecheckedError::NotExecuted(
+                        "Session is not owned by this execution.".to_string(),
+                    ));
+                }
+                if guard.managed_cancelled.as_deref() == Some(execution_id.as_str()) {
+                    return Err(PrecheckedError::NotExecuted(
+                        "Execution was cancelled before PTY write.".to_string(),
+                    ));
+                }
+                if guard.state != CommandState::Idle
+                    || guard.agent_input_locked
+                    || guard.submit_claim
+                {
+                    return Err(PrecheckedError::NotExecuted(
+                        "Session is not idle/unlocked for managed execution.".to_string(),
+                    ));
+                }
+                guard.last_command = Some(trimmed.clone());
+                guard.last_exit_code = None;
+                guard.state = CommandState::Running;
+                guard.running_since = Some(Instant::now());
+                guard.clean_recent.clear();
+                guard.clean_recent_total_bytes = 0;
+                guard.clean_recent_truncated = false;
+                let id = guard.record_history_entry(
+                    trimmed.clone(),
+                    source,
+                    Utc::now().to_rfc3339(),
+                    None,
+                    CommandRunStatus::Running,
+                    None,
+                );
+                guard.active_run_id = Some(id);
+                guard.bump_version();
+                (guard.shell, id)
+            };
+            let payload = command_payload(shell, &trimmed);
+            let write_result = {
+                let mut guard = lock_recover(&writer, "session.run_prechecked.write");
+                guard
+                    .write_all(payload.as_bytes())
+                    .and_then(|_| guard.flush())
+                    .map_err(|e| format!("Failed writing command to PTY: {e}"))
+            };
+            if let Err(err) = write_result {
+                let mut guard = lock_recover(&inner, "session.run_prechecked.write_err");
+                if guard.state == CommandState::Running {
+                    guard.state = CommandState::Idle;
+                    guard.running_since = None;
+                }
+                if guard.active_run_id == Some(run_id) {
+                    guard.finish_active_run(None);
+                }
+                guard.bump_version();
+                // Partial write cannot be ruled out: outcome unknown,
+                // caller must not blindly retry; session stays managed
+                // (isolated) until the executions layer terminates it.
+                return Err(PrecheckedError::WriteUnknown(err));
+            }
+            Ok(run_id)
         })
         .await
-        .map_err(|e| format!("Failed writing command to PTY: {e}"))
-        .and_then(|res| res);
-        if let Err(err) = write_result {
-            let mut guard = lock_recover(&self.inner, "session.run_prechecked.write_err");
-            if guard.state == CommandState::Running {
-                guard.state = CommandState::Idle;
-                guard.running_since = None;
-            }
-            if guard.active_run_id == Some(run_id) {
-                guard.finish_active_run(None);
-            }
-            guard.bump_version();
-            // The write may have partially reached the PTY: outcome is
-            // unknown and the caller must not blindly retry.
-            return Err(PrecheckedError::WriteUnknown(err));
+        .map_err(|e| {
+            PrecheckedError::WriteUnknown(format!("Failed writing command to PTY: {e}"))
+        })?;
+        if result.is_ok() {
+            self.push_snapshot();
         }
-        self.push_snapshot();
-        Ok(run_id)
+        result
     }
 
     #[cfg(test)]
@@ -966,7 +1021,9 @@ impl PtySession {
         // and used to collapse multi-line scripts. Write outside the lock.
         let payload = command_payload(shell, &trimmed);
         let writer = Arc::clone(&self.writer);
+        let gate = Arc::clone(&self.io_gate);
         let write_result = tokio::task::spawn_blocking(move || {
+            let _gate = lock_recover(&gate, "session.run_command.gate");
             let mut guard = lock_recover(&writer, "session.run_command.write");
             guard
                 .write_all(payload.as_bytes())
@@ -1148,6 +1205,7 @@ impl SessionManager {
             next_run_id: 1,
             active_run_id: None,
             managed_by: None,
+            managed_cancelled: None,
             submit_claim: false,
         }));
 
@@ -1157,6 +1215,7 @@ impl SessionManager {
             inner,
             master: Arc::new(Mutex::new(Box::new(pair.master))),
             writer: Arc::new(Mutex::new(writer)),
+            io_gate: Arc::new(Mutex::new(())),
             child: Arc::new(Mutex::new(child)),
             tx,
             audit: self.audit.clone(),
@@ -1532,6 +1591,7 @@ pub(crate) mod tests {
             next_run_id: 1,
             active_run_id: None,
             managed_by: None,
+            managed_cancelled: None,
             submit_claim: false,
         }));
 
@@ -1539,6 +1599,7 @@ pub(crate) mod tests {
             inner,
             master: Arc::new(Mutex::new(Box::new(MockMaster))),
             writer: Arc::new(Mutex::new(Box::new(SharedVecWriter(Arc::clone(&written))))),
+            io_gate: Arc::new(Mutex::new(())),
             child: Arc::new(Mutex::new(Box::new(MockChild {
                 killed: Arc::clone(&killed),
             }))),
@@ -2645,6 +2706,121 @@ pub(crate) mod tests {
         assert_eq!(entry.exit_code, Some(3));
 
         assert!(manager.remove(&session_id));
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+    #[tokio::test]
+    async fn managed_cancel_before_write_refuses_late_prechecked_submit() {
+        let tmp_dir = std::env::temp_dir().join(format!("cwt-gate-{}", Uuid::new_v4().simple()));
+        let audit = AuditLogger::new(tmp_dir.clone(), true);
+        let (sess, written, _) =
+            build_mock_session_with_owner("s-gate", None, ShellKind::Pwsh, audit);
+        sess.try_bind_managed("pb", "exec-1").unwrap();
+        // Cancel lands after claim, before any payload write.
+        sess.interrupt_managed("exec-1").unwrap();
+        let err = sess
+            .run_command_prechecked("echo hi".into(), "executions:pb".into(), "pb", "exec-1")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PrecheckedError::NotExecuted(_)));
+        assert!(
+            written.lock().unwrap().is_empty(),
+            "cancelled execution must never write"
+        );
+        assert!(sess.release_managed("exec-1"));
+        // Next execution is unaffected by the previous cancellation.
+        sess.try_bind_managed("pb", "exec-2").unwrap();
+        sess.run_command_prechecked("echo hi".into(), "executions:pb".into(), "pb", "exec-2")
+            .await
+            .unwrap();
+        assert!(!written.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn interrupt_and_next_bind_wait_for_blocked_payload_write() {
+        let tmp_dir = std::env::temp_dir().join(format!("cwt-gate-{}", Uuid::new_v4().simple()));
+        let audit = AuditLogger::new(tmp_dir.clone(), true);
+        let (sess, written, _) =
+            build_mock_session_with_owner("s-gate2", None, ShellKind::Pwsh, audit);
+        struct BarrierWriter {
+            sink: Arc<Mutex<Vec<u8>>>,
+            entered_tx: Option<std::sync::mpsc::Sender<()>>,
+            release_rx: Option<std::sync::mpsc::Receiver<()>>,
+        }
+        impl Write for BarrierWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if let Some(tx) = self.entered_tx.take() {
+                    let _ = tx.send(());
+                    if let Some(rx) = self.release_rx.take() {
+                        let _ = rx.recv();
+                    }
+                }
+                self.sink.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        {
+            let mut w = lock_recover(&sess.writer, "test.barrier_writer");
+            *w = Box::new(BarrierWriter {
+                sink: Arc::clone(&written),
+                entered_tx: Some(entered_tx),
+                release_rx: Some(release_rx),
+            });
+        }
+        sess.try_bind_managed("pb", "exec-1").unwrap();
+        let s1 = Arc::clone(&sess);
+        let submit = tokio::spawn(async move {
+            s1.run_command_prechecked("echo hi".into(), "executions:pb".into(), "pb", "exec-1")
+                .await
+        });
+        // Poll without blocking the single-threaded test runtime.
+        let mut entered = false;
+        for _ in 0..200 {
+            if entered_rx.try_recv().is_ok() {
+                entered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(entered, "payload write should enter barrier");
+        // While the payload write is blocked holding the gate, both
+        // the interrupt and a next-execution bind must wait; neither
+        // may overtake the write or steal ownership mid-write.
+        let s2 = Arc::clone(&sess);
+        let interrupt = std::thread::spawn(move || s2.interrupt_managed("exec-1"));
+        let s3 = Arc::clone(&sess);
+        let bind_next = std::thread::spawn(move || {
+            let released = s3.release_managed("exec-1");
+            (released, s3.try_bind_managed("pb", "exec-2"))
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            written.lock().unwrap().is_empty(),
+            "no IO may overtake blocked write"
+        );
+        release_tx.send(()).unwrap();
+        submit.await.unwrap().unwrap();
+        interrupt.join().unwrap().unwrap();
+        let (released, bind_result) = bind_next.join().unwrap();
+        // Order in the byte stream: payload first, then exactly one
+        // Ctrl+C for exec-1. Release/bind only proceeded after the
+        // gated IO finished, so no late interrupt hit exec-2.
+        let bytes = written.lock().unwrap().clone();
+        assert_eq!(bytes.iter().filter(|b| **b == 0x03).count(), 1);
+        assert_eq!(bytes.last(), Some(&0x03));
+        assert!(released);
+        // Session is still Running exec-1, so exec-2 cannot bind yet.
+        assert!(bind_result.is_err());
+        sess.finish_run_for_test(130);
+        sess.try_bind_managed("pb", "exec-2").unwrap();
+        let before = written.lock().unwrap().len();
+        assert!(sess.interrupt_managed("exec-1").is_err());
+        assert_eq!(written.lock().unwrap().len(), before);
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

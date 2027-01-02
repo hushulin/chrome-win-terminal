@@ -1270,6 +1270,22 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("cwt-exec-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&tmp).unwrap();
         let audit = AuditLogger::new(tmp.clone(), true); // headless deny
+        setup_with_audit(clients, journal, tmp, audit)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn setup_with_audit(
+        clients: Vec<ClientGrant>,
+        journal: Option<PathBuf>,
+        tmp: PathBuf,
+        audit: AuditLogger,
+    ) -> (
+        ExecutionRegistry,
+        SessionManager,
+        PathBuf,
+        Arc<PtySession>,
+        Arc<Mutex<Vec<u8>>>,
+    ) {
         let sessions = SessionManager::new(tmp.clone(), tmp.clone(), audit.clone());
         let (sess, written, _) = crate::pty_session::tests::build_mock_session_with_owner(
             "s1",
@@ -1651,6 +1667,15 @@ mod tests {
             .submit("pb", req("kother", "echo hello"), &sessions)
             .unwrap_err();
         assert_eq!(err.0, StatusCode::CONFLICT);
+        // Running is published before the gated PTY write; wait for
+        // the actual payload before simulating completion.
+        for _ in 0..100 {
+            if !written.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!written.lock().unwrap().is_empty());
         sess.finish_run_for_test(0);
         wait_state(&reg, "pb", &ids[0], ExecutionState::Exited).await;
         let text = String::from_utf8_lossy(&written.lock().unwrap()).to_string();
@@ -1662,7 +1687,11 @@ mod tests {
     async fn cancel_previous_never_interrupts_next_and_release_restores_legacy() {
         let (reg, sessions, tmp, sess, written) =
             setup(vec![client("pb", "synthetic-token", &["s1"])], None);
-        // Controller freeze: locked session cannot be reserved.
+        // Controller freeze before reservation (the lock route is
+        // available while unmanaged; while managed it returns 409
+        // by design - see routes test - so freeze/release of a
+        // managed session stays closed as an activation gate).
+        // Locked session cannot be reserved.
         sess.set_agent_lock(true);
         assert!(reg
             .submit("pb", req("kf", "echo hello"), &sessions)
@@ -1740,5 +1769,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(tmp);
         let _ = std::fs::remove_dir_all(tmp2);
         let _ = std::fs::remove_dir_all(tmp3);
+    }
+    #[tokio::test]
+    async fn cancel_during_approval_wait_never_executes() {
+        let tmp = std::env::temp_dir().join(format!("cwt-exec-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        // Approval would be granted after 600ms; cancel lands first.
+        let audit = AuditLogger::new(tmp.clone(), true).with_test_approval(600, true);
+        let (reg, sessions, tmp2, _sess, written) = setup_with_audit(
+            vec![client("pb", "synthetic-token", &["s1"])],
+            None,
+            tmp.clone(),
+            audit,
+        );
+        let (view, _) = reg
+            .submit("pb", req("kappr", "git push origin main"), &sessions)
+            .unwrap();
+        wait_state(
+            &reg,
+            "pb",
+            &view.execution_id,
+            ExecutionState::AwaitingApproval,
+        )
+        .await;
+        reg.cancel("pb", &view.execution_id, &sessions).unwrap();
+        wait_state(&reg, "pb", &view.execution_id, ExecutionState::Cancelled).await;
+        // Even after the late approval arrives, nothing is written.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(written.lock().unwrap().is_empty());
+        assert_eq!(
+            reg.get("pb", &view.execution_id).unwrap().state,
+            ExecutionState::Cancelled
+        );
+        let _ = std::fs::remove_dir_all(tmp);
+        let _ = std::fs::remove_dir_all(tmp2);
+    }
+
+    #[tokio::test]
+    async fn approval_expiry_never_executes() {
+        let tmp = std::env::temp_dir().join(format!("cwt-exec-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        // Approval arrives after 2s but expiry is 1s.
+        let audit = AuditLogger::new(tmp.clone(), true).with_test_approval(2000, true);
+        let (reg, sessions, tmp2, _sess, written) = setup_with_audit(
+            vec![client("pb", "synthetic-token", &["s1"])],
+            None,
+            tmp.clone(),
+            audit,
+        );
+        let mut r = req("kexp", "git push origin main");
+        r.approval_expiry_secs = Some(1);
+        let (view, _) = reg.submit("pb", r, &sessions).unwrap();
+        wait_state(&reg, "pb", &view.execution_id, ExecutionState::Expired).await;
+        assert!(written.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(tmp);
+        let _ = std::fs::remove_dir_all(tmp2);
     }
 }

@@ -900,4 +900,46 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+    #[tokio::test]
+    async fn api_lock_session_conflicts_while_managed_and_works_when_unmanaged() {
+        let (state, tmp_dir, audit) = build_test_state();
+        let (sess, _, _) = crate::pty_session::tests::build_mock_session_with_owner(
+            "s-lock",
+            None,
+            ShellKind::Pwsh,
+            audit,
+        );
+        state
+            .sessions
+            .insert_for_test("s-lock".to_string(), Arc::clone(&sess));
+        // Unmanaged: controller freeze/release via the real route.
+        let resp = lock_session(
+            State(Arc::clone(&state)),
+            Path("s-lock".to_string()),
+            HeaderMap::new(),
+            Json(LockReq { locked: true }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = lock_session(
+            State(Arc::clone(&state)),
+            Path("s-lock".to_string()),
+            HeaderMap::new(),
+            Json(LockReq { locked: false }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        // Managed: freeze/release stays closed (409) by design; it is
+        // an activation gate, not an unauthorized control path.
+        sess.try_bind_managed("pb", "exec-1").unwrap();
+        let resp = lock_session(
+            State(state),
+            Path("s-lock".to_string()),
+            HeaderMap::new(),
+            Json(LockReq { locked: true }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
