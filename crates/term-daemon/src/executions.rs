@@ -65,7 +65,7 @@ impl ExecutionState {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionEvent {
     pub seq: u64,
     pub kind: String,
@@ -104,6 +104,8 @@ struct Execution {
     next_seq: u64,
     cancel_requested: bool,
     deadline_exceeded: bool,
+    submit_claimed: bool,
+    recovered_gap: bool,
 }
 
 impl Execution {
@@ -151,15 +153,86 @@ pub struct ExecutionRegistry {
 }
 
 fn payload_hash(parts: &[&str]) -> String {
-    // FNV-1a: conflict detection only, not a security digest.
-    let mut h: u64 = 0xcbf29ce484222325;
+    // SHA-256 over length-prefixed canonical encoding of every effective
+    // parameter; length prefixes prevent field-boundary ambiguity.
+    let mut msg = Vec::new();
     for part in parts {
-        for b in part.bytes().chain(std::iter::once(0u8)) {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
+        msg.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        msg.extend_from_slice(part.as_bytes());
+    }
+    sha256_hex(&msg)
+}
+
+#[allow(clippy::chunks_exact_to_as_chunks)]
+fn sha256_hex(msg: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (msg.len() as u64) * 8;
+    let mut data = msg.to_vec();
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in data.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (i, v) in [a, b, c, d, e, f, g, hh].iter().enumerate() {
+            h[i] = h[i].wrapping_add(*v);
         }
     }
-    format!("{h:016x}")
+    h.iter().map(|v| format!("{v:08x}")).collect()
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -244,33 +317,46 @@ impl ExecutionRegistry {
         self.clients.iter().find(|c| c.client_id == client_id)
     }
 
-    fn journal_append(&self, exec: &Execution) {
-        let Some(path) = &self.journal_path else {
-            return;
-        };
+    fn journal_append(&self, exec: &Execution) -> Result<(), String> {
         let rec = serde_json::json!({
             "execution_id": exec.id,
             "client_id": exec.client_id,
             "session_id": exec.session_id,
             "idempotency_key": exec.idempotency_key,
             "payload_hash": exec.payload_hash,
+            "turn_ref": exec.turn_ref,
             "state": exec.state,
             "exit_code": exec.exit_code,
             "rule": exec.rule,
             "created_at": exec.created_at,
             "updated_at": exec.updated_at,
+            "next_seq": exec.next_seq,
+            "events": exec.events.iter().collect::<Vec<_>>(),
         });
-        if let Ok(line) = serde_json::to_string(&rec) {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
-                let _ = writeln!(f, "{line}");
+        self.audit.log_execution(&rec);
+        let Some(path) = &self.journal_path else {
+            return Ok(());
+        };
+        // Bounded journal: refuse unbounded growth; caller treats failure
+        // as not-persisted and must not execute / must surface unknown.
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.len() > 8 * 1024 * 1024 {
+                return Err("executions journal exceeds bound".into());
             }
         }
-        self.audit.log_execution(&rec);
+        let line = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| format!("journal open failed: {e}"))?;
+        writeln!(f, "{line}").map_err(|e| format!("journal write failed: {e}"))?;
+        f.flush()
+            .map_err(|e| format!("journal flush failed: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("journal sync failed: {e}"))?;
+        Ok(())
     }
 
     #[allow(dead_code)]
@@ -284,8 +370,12 @@ impl ExecutionRegistry {
         let mut recovered: Vec<Execution> = Vec::new();
         {
             let mut inner = self.inner.lock().unwrap();
-            for line in content.lines() {
+            let lines: Vec<&str> = content.lines().collect();
+            let start = lines.len().saturating_sub(10_000);
+            let mut corrupt = start > 0;
+            for line in &lines[start..] {
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                    corrupt = true;
                     continue;
                 };
                 let (Some(id), Some(client), Some(session), Some(key), Some(hash)) = (
@@ -318,11 +408,27 @@ impl ExecutionRegistry {
                         next_seq: 1,
                         cancel_requested: false,
                         deadline_exceeded: false,
+                        submit_claimed: false,
+                        recovered_gap: false,
                     });
                 exec.state = state;
                 exec.exit_code = v["exit_code"].as_i64().map(|c| c as i32);
                 exec.rule = v["rule"].as_str().map(str::to_string);
                 exec.updated_at = v["updated_at"].as_str().unwrap_or_default().to_string();
+                exec.turn_ref = v["turn_ref"].as_str().map(str::to_string);
+                if let Ok(events) =
+                    serde_json::from_value::<Vec<ExecutionEvent>>(v["events"].clone())
+                {
+                    exec.events = events.into_iter().collect();
+                    while exec.events.len() > self.event_cap {
+                        exec.events.pop_front();
+                    }
+                }
+                if let Some(ns) = v["next_seq"].as_u64() {
+                    exec.next_seq = ns.max(exec.events.back().map(|e| e.seq + 1).unwrap_or(1));
+                } else if !exec.events.is_empty() {
+                    exec.next_seq = exec.events.back().map(|e| e.seq + 1).unwrap_or(1);
+                }
                 inner
                     .idempotency
                     .insert((client.to_string(), key.to_string()), id.to_string());
@@ -330,6 +436,9 @@ impl ExecutionRegistry {
             // Restart: non-terminal executions are outcome_unknown and are
             // never replayed; idempotency still returns the original.
             for exec in inner.executions.values_mut() {
+                if corrupt || exec.events.is_empty() {
+                    exec.recovered_gap = true;
+                }
                 if !exec.state.is_terminal() {
                     exec.state = ExecutionState::OutcomeUnknown;
                     exec.updated_at = Utc::now().to_rfc3339();
@@ -339,7 +448,7 @@ impl ExecutionRegistry {
             }
         }
         for exec in &recovered {
-            self.journal_append(exec);
+            let _ = self.journal_append(exec);
         }
     }
 
@@ -375,8 +484,21 @@ impl ExecutionRegistry {
             );
             clone_execution_meta(exec)
         };
-        self.journal_append(&snapshot);
-        true
+        match self.journal_append(&snapshot) {
+            Ok(()) => true,
+            Err(e) => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(exec) = inner.executions.get_mut(id) {
+                    push_event(
+                        exec,
+                        self.event_cap,
+                        "journal_error",
+                        Some(bounded(&e, MAX_DETAIL_CHARS)),
+                    );
+                }
+                false
+            }
+        }
     }
 
     fn push_detail_event(&self, id: &str, kind: &str, detail: String) {
@@ -420,10 +542,12 @@ impl ExecutionRegistry {
         let timeout_secs = req.timeout_secs.unwrap_or(300).clamp(1, 3600);
         let approval_expiry_secs = req.approval_expiry_secs.unwrap_or(300).clamp(1, 3600);
         let hash = payload_hash(&[
+            client_id,
             &req.session_id,
             &req.command,
             req.turn_ref.as_deref().unwrap_or(""),
             &timeout_secs.to_string(),
+            &approval_expiry_secs.to_string(),
         ]);
 
         // Idempotency first: replay returns the original, never re-executes.
@@ -441,6 +565,12 @@ impl ExecutionRegistry {
                     ));
                 }
                 return Ok((exec.view(), false));
+            }
+            if inner.executions.len() >= 1024 {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "executions registry bound reached".into(),
+                ));
             }
             if inner
                 .executions
@@ -488,6 +618,8 @@ impl ExecutionRegistry {
             next_seq: 1,
             cancel_requested: false,
             deadline_exceeded: false,
+            submit_claimed: false,
+            recovered_gap: false,
         };
         let mut exec = exec;
         push_event(&mut exec, self.event_cap, "submitted", None);
@@ -515,10 +647,23 @@ impl ExecutionRegistry {
             );
             inner.executions.insert(id.clone(), exec);
         }
-        {
+        // Reliable persistence gate: if the submitted record cannot be
+        // durably journaled, do not execute and do not keep idempotency.
+        let snapshot = {
             let inner = self.inner.lock().unwrap();
-            if let Some(e) = inner.executions.get(&id) {
-                self.journal_append(e);
+            inner.executions.get(&id).map(clone_execution_meta)
+        };
+        if let Some(snapshot) = snapshot {
+            if let Err(e) = self.journal_append(&snapshot) {
+                let mut inner = self.inner.lock().unwrap();
+                inner.executions.remove(&id);
+                inner
+                    .idempotency
+                    .remove(&(client_id.to_string(), req.idempotency_key.clone()));
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("execution not persisted, not executed: {e}"),
+                ));
             }
         }
         let reg = self.clone();
@@ -545,7 +690,9 @@ impl ExecutionRegistry {
             (e.client_id.clone(), e.session_id.clone())
         };
         let source = format!("executions:{client_id}");
-        self.transition(&id, ExecutionState::Classifying, None, None, None);
+        if !self.transition(&id, ExecutionState::Classifying, None, None, None) {
+            return;
+        }
         let decision = evaluate_command_in_shell(command.trim(), Some(snap.shell));
         let rule = decision.matched_rule.clone();
         match decision.level {
@@ -640,13 +787,22 @@ impl ExecutionRegistry {
         }
 
         // Re-validate after approval: cancelled/expired/locked/busy never runs.
-        let (terminal, cancel_requested, _) = self.flags(&id);
-        if terminal {
-            return;
-        }
-        if cancel_requested {
-            self.transition(&id, ExecutionState::Cancelled, None, rule, None);
-            return;
+        // Linearized claim: cancel either wins before this point (no PTY
+        // write ever) or observes submit_claimed and goes through interrupt.
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(exec) = inner.executions.get_mut(&id) else {
+                return;
+            };
+            if exec.state.is_terminal() {
+                return;
+            }
+            if exec.cancel_requested {
+                drop(inner);
+                self.transition(&id, ExecutionState::Cancelled, None, rule, None);
+                return;
+            }
+            exec.submit_claimed = true;
         }
         if !session.managed_still_valid(&client_id) {
             self.transition(
@@ -659,6 +815,17 @@ impl ExecutionRegistry {
             return;
         }
 
+        if !self.transition(&id, ExecutionState::Running, None, rule.clone(), None) {
+            // Running record not durable: never write to PTY.
+            self.transition(
+                &id,
+                ExecutionState::OutcomeUnknown,
+                None,
+                rule,
+                Some("running state not persisted; not executed".into()),
+            );
+            return;
+        }
         let run_id = match session
             .run_command_prechecked(command.clone(), source, &client_id)
             .await
@@ -669,7 +836,6 @@ impl ExecutionRegistry {
                 return;
             }
         };
-        self.transition(&id, ExecutionState::Running, None, rule.clone(), None);
 
         let started = Instant::now();
         let mut interrupt_sent_at: Option<Instant> = None;
@@ -761,11 +927,12 @@ impl ExecutionRegistry {
             .executions
             .get(id)
             .filter(|e| e.client_id == client_id)?;
-        let gap = exec
-            .events
-            .front()
-            .map(|first| after + 1 < first.seq)
-            .unwrap_or(false);
+        let gap = exec.recovered_gap
+            || exec
+                .events
+                .front()
+                .map(|first| after + 1 < first.seq)
+                .unwrap_or(false);
         let events = exec
             .events
             .iter()
@@ -791,7 +958,12 @@ impl ExecutionRegistry {
                 return Some(exec.view());
             }
             exec.cancel_requested = true;
-            (exec.state, exec.session_id.clone())
+            let effective = if exec.submit_claimed && !exec.state.is_terminal() {
+                ExecutionState::Running
+            } else {
+                exec.state
+            };
+            (effective, exec.session_id.clone())
         };
         if state != ExecutionState::Running {
             // Pre-running: terminal now; an in-flight approval re-validates
@@ -838,10 +1010,12 @@ fn clone_execution_meta(exec: &Execution) -> Execution {
         rule: exec.rule.clone(),
         created_at: exec.created_at.clone(),
         updated_at: exec.updated_at.clone(),
-        events: VecDeque::new(),
+        events: exec.events.clone(),
         next_seq: exec.next_seq,
         cancel_requested: exec.cancel_requested,
         deadline_exceeded: exec.deadline_exceeded,
+        submit_claimed: exec.submit_claimed,
+        recovered_gap: exec.recovered_gap,
     }
 }
 
@@ -1020,7 +1194,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("cwt-exec-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&tmp).unwrap();
         let journal = tmp.join("executions-journal.jsonl");
-        let hash = payload_hash(&["s1", "echo hello", "turn-1", "30"]);
+        let hash = payload_hash(&["pb", "s1", "echo hello", "turn-1", "30", "30"]);
         std::fs::write(
             &journal,
             format!(
@@ -1042,6 +1216,77 @@ mod tests {
         assert!(written.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(tmp);
         let _ = std::fs::remove_dir_all(tmp2);
+    }
+
+    #[tokio::test]
+    async fn journal_failure_prevents_execution() {
+        let tmp = std::env::temp_dir().join(format!("cwt-exec-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        // Journal path is a directory: open/append must fail.
+        let (reg, sessions, tmp2, _, written) = setup(
+            vec![client("pb", "synthetic-token", &["s1"])],
+            Some(tmp.clone()),
+        );
+        let err = reg
+            .submit("pb", req("kj", "echo hello"), &sessions)
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(written.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(tmp);
+        let _ = std::fs::remove_dir_all(tmp2);
+    }
+
+    #[tokio::test]
+    async fn restart_restores_turn_events_and_seq() {
+        let tmp = std::env::temp_dir().join(format!("cwt-exec-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let journal = tmp.join("j.jsonl");
+        let (reg, sessions, tmp2, sess, _) = setup(
+            vec![client("pb", "synthetic-token", &["s1"])],
+            Some(journal.clone()),
+        );
+        let (view, _) = reg
+            .submit("pb", req("kr", "echo hello"), &sessions)
+            .unwrap();
+        wait_state(&reg, "pb", &view.execution_id, ExecutionState::Running).await;
+        sess.finish_run_for_test(0);
+        wait_state(&reg, "pb", &view.execution_id, ExecutionState::Exited).await;
+        drop(reg);
+        let (reg2, _s2, tmp3, _, _) = setup(
+            vec![client("pb", "synthetic-token", &["s1"])],
+            Some(journal),
+        );
+        let restored = reg2.get("pb", &view.execution_id).unwrap();
+        assert_eq!(restored.state, ExecutionState::Exited);
+        assert_eq!(restored.turn_ref.as_deref(), Some("turn-1"));
+        let (events, _gap) = reg2.events("pb", &view.execution_id, 0).unwrap();
+        assert!(!events.is_empty());
+        assert!(events.windows(2).all(|w| w[0].seq < w[1].seq));
+        let _ = std::fs::remove_dir_all(tmp);
+        let _ = std::fs::remove_dir_all(tmp2);
+        let _ = std::fs::remove_dir_all(tmp3);
+    }
+
+    #[tokio::test]
+    async fn sequential_executions_do_not_interfere_and_hash_binds_params() {
+        assert_ne!(payload_hash(&["a", "bc"]), payload_hash(&["ab", "c"]));
+        assert_eq!(payload_hash(&["x"]).len(), 64);
+        let (reg, sessions, tmp, sess, _) =
+            setup(vec![client("pb", "synthetic-token", &["s1"])], None);
+        for key in ["k-a", "k-b"] {
+            let (view, _) = reg.submit("pb", req(key, "echo hello"), &sessions).unwrap();
+            wait_state(&reg, "pb", &view.execution_id, ExecutionState::Running).await;
+            sess.finish_run_for_test(0);
+            wait_state(&reg, "pb", &view.execution_id, ExecutionState::Exited).await;
+        }
+        // Different approval_expiry with same key is a different payload.
+        let mut other = req("k-a", "echo hello");
+        other.approval_expiry_secs = Some(31);
+        assert_eq!(
+            reg.submit("pb", other, &sessions).unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
