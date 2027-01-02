@@ -44,6 +44,11 @@ pub struct PolicyDecision {
     /// whitespace-collapsed, pipe-spacing canonicalized), not the raw input.
     #[serde(default)]
     pub matched_span: Option<(usize, usize)>,
+    /// Why read-only literal masking declined and the original gate was
+    /// kept (e.g. `unknown_parameter`), when a pipe-to-shell needle
+    /// matched. `None` when masking applied or was not relevant.
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
 }
 
 /// Default session owner/instance name when none is specified.

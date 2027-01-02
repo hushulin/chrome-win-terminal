@@ -131,6 +131,7 @@ pub fn evaluate_command_in_shell(command: &str, shell: Option<ShellKind>) -> Pol
             matched_rule: None,
             matched_needle: None,
             matched_span: None,
+            fallback_reason: None,
         };
     }
 
@@ -144,6 +145,7 @@ pub fn evaluate_command_in_shell(command: &str, shell: Option<ShellKind>) -> Pol
             matched_rule: Some("destructive_fs".to_string()),
             matched_needle: Some("format <drive>".to_string()),
             matched_span: None,
+            fallback_reason: None,
         };
     }
 
@@ -160,11 +162,14 @@ pub fn evaluate_command_in_shell(command: &str, shell: Option<ShellKind>) -> Pol
     // exec) or any parse uncertainty fall back to the unmasked text and
     // the original gate. Every other needle — credentials in particular,
     // where a quoted path is still sensitive — always matches full text.
-    let masked = match shell {
-        Some(shell) if raw_input_is_single_trusted_line(command) => {
-            mask_readonly_literal_args(command, &normalized, shell)
-        }
-        _ => None,
+    let (masked, fallback_reason): (Option<String>, Option<&'static str>) = match shell {
+        None => (None, Some("shell_unconfirmed")),
+        Some(ShellKind::Cmd) => (None, Some("shell_not_modeled")),
+        Some(_) if !raw_input_is_single_trusted_line(command) => (None, Some("raw_line_untrusted")),
+        Some(shell) => match mask_readonly_literal_args(command, &normalized, shell) {
+            Ok(masked) => (Some(masked), None),
+            Err(reason) => (None, Some(reason)),
+        },
     };
     let pipe_view: &str = masked.as_deref().unwrap_or(&normalized);
 
@@ -176,12 +181,24 @@ pub fn evaluate_command_in_shell(command: &str, shell: Option<ShellKind>) -> Pol
                 &normalized
             };
             if let Some(start) = view.find(needle) {
+                let fallback = if needle.starts_with("| ") {
+                    fallback_reason
+                } else {
+                    None
+                };
                 return PolicyDecision {
                     level: rule.level,
-                    reason: format!("{} (matched '{}')", rule.reason, needle),
+                    reason: match fallback {
+                        Some(reason) => format!(
+                            "{} (matched '{}'; masking fallback: {})",
+                            rule.reason, needle, reason
+                        ),
+                        None => format!("{} (matched '{}')", rule.reason, needle),
+                    },
                     matched_rule: Some(rule.id.to_string()),
                     matched_needle: Some(needle.to_string()),
                     matched_span: Some((start, start + needle.len())),
+                    fallback_reason: fallback.map(str::to_string),
                 };
             }
         }
@@ -193,6 +210,7 @@ pub fn evaluate_command_in_shell(command: &str, shell: Option<ShellKind>) -> Pol
         matched_rule: None,
         matched_needle: None,
         matched_span: None,
+        fallback_reason: None,
     }
 }
 
@@ -326,9 +344,14 @@ struct Token {
     prefix: String,
 }
 
-/// Tokenize one pipeline segment. Returns `None` on compound/dynamic
-/// syntax or parse uncertainty; the caller then keeps the original gate.
-fn tokenize_segment(segment: &str, base: usize, shell: ShellKind) -> Option<Vec<Token>> {
+/// Tokenize one pipeline segment. `Err(reason)` on compound/dynamic
+/// syntax or parse uncertainty; the caller then keeps the original gate
+/// and records the conservative fallback reason for audit.
+fn tokenize_segment(
+    segment: &str,
+    base: usize,
+    shell: ShellKind,
+) -> Result<Vec<Token>, &'static str> {
     let bytes = segment.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0usize;
@@ -343,22 +366,33 @@ fn tokenize_segment(segment: &str, base: usize, shell: ShellKind) -> Option<Vec<
         let mut quoted = None;
         let mut prefix = String::new();
         while i < bytes.len() && bytes[i] != b' ' {
-            let ch = segment[i..].chars().next()?;
+            let ch = segment[i..].chars().next().ok_or("parse_uncertainty")?;
             if ch == '\'' || ch == '"' {
                 if quoted.is_some() {
-                    return None; // concatenated literals: not proven data
+                    return Err("concatenated_literal"); // not proven data
                 }
                 prefix = segment[start..i].to_string();
+                if prefix.contains('\\') {
+                    return Err("invalid_windows_path");
+                }
                 let qstart = i;
                 i += 1;
+                let content_start = i;
                 loop {
                     if i >= bytes.len() {
-                        return None; // unterminated
+                        return Err("unterminated_quote");
                     }
-                    let c = segment[i..].chars().next()?;
-                    // Dynamic content is never proven literal data.
-                    if matches!(c, '$' | '`' | '\\') || (ch == '"' && c == '!') {
-                        return None;
+                    let c = segment[i..].chars().next().ok_or("parse_uncertainty")?;
+                    // Dynamic content is never proven literal data. A
+                    // backslash is literal in PowerShell (path separator /
+                    // regex escape; backtick is the escape), so it is
+                    // allowed only there; Git Bash keeps the original
+                    // rejection because backslash escapes there.
+                    if matches!(c, '$' | '`')
+                        || (c == '\\' && shell != ShellKind::Pwsh)
+                        || (ch == '"' && c == '!')
+                    {
+                        return Err("dynamic_quoted_content");
                     }
                     if c == ch {
                         // PowerShell '' / "" escaped quote. In Git Bash a
@@ -368,19 +402,28 @@ fn tokenize_segment(segment: &str, base: usize, shell: ShellKind) -> Option<Vec<
                             i += 2;
                             continue;
                         }
-                        i += 1;
                         break;
                     }
                     i += c.len_utf8();
                 }
+                // UNC/network paths are not proven local read-only data.
+                let content = &segment[content_start..i];
+                if shell == ShellKind::Pwsh
+                    && (content.starts_with("\\\\") || content.starts_with("//"))
+                {
+                    return Err("unc_path");
+                }
+                i += 1; // closing quote
                 quoted = Some((base + qstart, base + i));
                 // Nothing may follow the closing quote in this token.
                 if i < bytes.len() && bytes[i] != b' ' {
-                    return None;
+                    return Err("trailing_after_quote");
                 }
                 break;
             }
             // Shell metacharacters outside quotes: compound/dynamic syntax.
+            // A backslash is a metacharacter except in PowerShell, where it
+            // is only a path separator; the token shape is validated below.
             if matches!(
                 ch,
                 ';' | '&'
@@ -392,7 +435,6 @@ fn tokenize_segment(segment: &str, base: usize, shell: ShellKind) -> Option<Vec<
                     | '}'
                     | '$'
                     | '`'
-                    | '\\'
                     | '#'
                     | '%'
                     | '^'
@@ -404,10 +446,14 @@ fn tokenize_segment(segment: &str, base: usize, shell: ShellKind) -> Option<Vec<
                     | '~'
                     | ','
                     | '@'
-            ) {
-                return None;
+            ) || (ch == '\\' && shell != ShellKind::Pwsh)
+            {
+                return Err("shell_metacharacter");
             }
             i += ch.len_utf8();
+        }
+        if quoted.is_none() && shell == ShellKind::Pwsh {
+            validate_pwsh_unquoted_token(&segment[start..i])?;
         }
         tokens.push(Token {
             start: base + start,
@@ -416,21 +462,69 @@ fn tokenize_segment(segment: &str, base: usize, shell: ShellKind) -> Option<Vec<
             prefix,
         });
     }
-    Some(tokens)
+    Ok(tokens)
+}
+
+/// An unquoted PowerShell token containing a backslash is only proven
+/// literal data when it has a plain Windows path shape: optional known
+/// flag prefix (`-path:`), optional drive letter, then path components
+/// of ordinary filename characters. UNC paths, stray colons, and other
+/// shapes keep the original gate.
+fn validate_pwsh_unquoted_token(token: &str) -> Result<(), &'static str> {
+    if !token.contains('\\') {
+        return Ok(());
+    }
+    if token.starts_with("\\\\") || token.starts_with("//") {
+        return Err("unc_path");
+    }
+    // Strip a `-flag:` prefix; the flag itself is checked by the caller.
+    let value = match token.strip_prefix('-') {
+        Some(rest) => match rest.split_once(':') {
+            Some((_, value)) => value,
+            None => return Err("invalid_windows_path"),
+        },
+        None => token,
+    };
+    if value.starts_with("\\\\") || value.starts_with("//") {
+        return Err("unc_path");
+    }
+    // Optional drive letter (`c:`), then no further colons.
+    let path = match value.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => &value[2..],
+        _ => value,
+    };
+    if path.is_empty() || path.contains(':') {
+        return Err("invalid_windows_path");
+    }
+    if !path
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '\\' | '/' | '.' | '_' | '-' | '+'))
+    {
+        return Err("invalid_windows_path");
+    }
+    Ok(())
 }
 
 /// Mask quoted literal argument values, but only for a command that is
 /// provably a pipeline of known read-only query commands with known
-/// parameters. Returns `None` (original gate) for anything else.
-fn mask_readonly_literal_args(raw: &str, normalized: &str, shell: ShellKind) -> Option<String> {
+/// parameters. `Err(reason)` (original gate) for anything else; the
+/// reason is recorded in audit so a false positive can be diagnosed
+/// without guessing which conservative check declined.
+fn mask_readonly_literal_args(
+    raw: &str,
+    normalized: &str,
+    shell: ShellKind,
+) -> Result<String, &'static str> {
     // Raw command-name casing: PowerShell is case-insensitive, Git Bash is
     // not. Normalization lowercases everything, so verify the raw pipeline
     // command names before trusting the normalized parse.
-    for name in raw_pipeline_command_names(raw, shell)? {
+    for name in raw_pipeline_command_names(raw, shell).ok_or("unparseable_command_names")? {
         let known = readonly_command_flags(shell, &name.to_ascii_lowercase()).is_some();
-        let case_ok = shell == ShellKind::Pwsh || name == name.to_ascii_lowercase();
-        if !known || !case_ok {
-            return None;
+        if !known {
+            return Err("unknown_command");
+        }
+        if shell != ShellKind::Pwsh && name != name.to_ascii_lowercase() {
+            return Err("command_case_mismatch");
         }
     }
     // Split into pipeline segments on unquoted `|`; a quoted pipe is the
@@ -461,7 +555,7 @@ fn mask_readonly_literal_args(raw: &str, normalized: &str, shell: ShellKind) -> 
         }
     }
     if quote.is_some() {
-        return None;
+        return Err("unterminated_quote");
     }
     segments.push((seg_start, &normalized[seg_start..]));
 
@@ -469,12 +563,13 @@ fn mask_readonly_literal_args(raw: &str, normalized: &str, shell: ShellKind) -> 
     let mut masked_any = false;
     for (base, segment) in segments {
         let tokens = tokenize_segment(segment, base, shell)?;
-        let (command, args) = tokens.split_first()?;
+        let (command, args) = tokens.split_first().ok_or("empty_pipeline_segment")?;
         // Command name itself must be a bare known read-only command.
         if command.quoted.is_some() {
-            return None;
+            return Err("quoted_command_name");
         }
-        let flags = readonly_command_flags(shell, &normalized[command.start..command.end])?;
+        let flags = readonly_command_flags(shell, &normalized[command.start..command.end])
+            .ok_or("unknown_command")?;
         for arg in args {
             let text = &normalized[arg.start..arg.end];
             if let Some((qs, qe)) = arg.quoted {
@@ -487,9 +582,12 @@ fn mask_readonly_literal_args(raw: &str, normalized: &str, shell: ShellKind) -> 
                     ShellKind::GitBash => !arg.prefix.ends_with(':'),
                     ShellKind::Cmd => false,
                 };
+                if !sep_ok {
+                    return Err("flag_value_syntax_mismatch");
+                }
                 let p = arg.prefix.trim_end_matches([':', '=']);
-                if !sep_ok || !(p.is_empty() || flags.contains(&p)) {
-                    return None;
+                if !(p.is_empty() || flags.contains(&p)) {
+                    return Err("unknown_parameter");
                 }
                 for b in &mut out[qs + 1..qe - 1] {
                     *b = b'#';
@@ -506,17 +604,17 @@ fn mask_readonly_literal_args(raw: &str, normalized: &str, shell: ShellKind) -> 
                         .chars()
                         .all(|c| flags.iter().any(|f| f.len() == 2 && f.ends_with(c)));
                 if !flags.contains(&name) && !combined {
-                    return None; // unknown parameter: original gate
+                    return Err("unknown_parameter");
                 }
                 let sep = match shell {
                     ShellKind::Pwsh => ':',
                     _ => '=',
                 };
                 if text.contains(['=', ':']) && !text.contains(sep) {
-                    return None; // other shell's flag-value syntax
+                    return Err("flag_value_syntax_mismatch");
                 }
                 if text.contains(sep) && text.split(sep).nth(1).is_some_and(|v| v.is_empty()) {
-                    return None;
+                    return Err("empty_flag_value");
                 }
             }
             // Plain positional tokens (paths, unquoted patterns) need no
@@ -524,9 +622,9 @@ fn mask_readonly_literal_args(raw: &str, normalized: &str, shell: ShellKind) -> 
         }
     }
     if masked_any {
-        String::from_utf8(out).ok()
+        String::from_utf8(out).map_err(|_| "mask_encoding_error")
     } else {
-        None
+        Err("no_maskable_literal")
     }
 }
 
@@ -933,6 +1031,101 @@ mod tests {
                 "bash syntax mismatch must keep gate: {raw}"
             );
         }
+    }
+
+    #[test]
+    fn pwsh_windows_path_args_in_readonly_query_are_safe() {
+        // Regression (v0.1.8 field): masking rejected every backslash, so a
+        // proven read-only PowerShell query with a real Windows path fell
+        // back to the pipe-to-shell gate. In PowerShell a backslash is a
+        // path separator / literal, never an escape (backtick is).
+        for cmd in [
+            r"Select-String -Pattern 'ACP|sh' -Path C:\temp\sample.txt",
+            r"Select-String -Pattern 'ACP|sh' 'C:\temp\sample.txt'",
+            r#"Select-String -Pattern 'ACP|sh' -Path "C:\temp\sample.txt""#,
+            r"Select-String -Pattern 'ACP|sh' -Path 'C:\Program Files\sample.txt'",
+            r#"Select-String -Pattern "ACP|sh" -Path "C:\Program Files\sample.txt""#,
+            r"Select-String -Pattern 'ACP|sh' -Path:C:\temp\sample.txt",
+            r"Select-String -Pattern 'a\.b|sh' notes.txt",
+            r"Get-Content 'C:\Program Files\notes.txt' | Select-String -Pattern 'x|bash'",
+            r"Get-ChildItem -Path C:\temp\docs | Select-String -Pattern 'x|powershell'",
+            r"Select-String -Pattern 'ACP|sh' .\docs\notes.txt",
+            r"Select-String -Pattern 'ACP|sh' ..\docs\notes.txt",
+        ] {
+            assert_eq!(
+                evaluate_command_in_shell(cmd, Some(ShellKind::Pwsh)).level,
+                RiskLevel::Safe,
+                "windows path arg is data, not code: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn pwsh_backslash_widening_stays_narrow() {
+        // Adjacent negatives: backslash allowance must not become a generic
+        // quote/escape bypass. Classification only; nothing executes.
+        for cmd in [
+            // UNC / network path: not proven local read-only data.
+            r"Select-String -Pattern 'ACP|sh' -Path \\server\share\sample.txt",
+            r"Select-String -Pattern 'ACP|sh' -Path '\\server\share\sample.txt'",
+            // Dynamic content in double quotes still gates, path or not.
+            r#"Select-String -Pattern "ACP|sh" -Path "C:\temp\$x.txt""#,
+            "Select-String -Pattern 'ACP|sh' -Path \"C:\\temp\\`n.txt\"",
+            // Unknown command / parameter with a Windows path still gates.
+            r"some-tool 'a|sh' C:\temp\sample.txt",
+            r"Select-String -Pattern 'a|sh' -UnknownFlag C:\temp\sample.txt",
+            // Compound syntax / real pipeline after the path still gates.
+            r"Select-String -Pattern 'a|b' C:\temp\sample.txt | sh",
+            r"Select-String -Pattern 'a|sh' C:\temp\sample.txt; ls",
+        ] {
+            assert_eq!(
+                evaluate_command_in_shell(cmd, Some(ShellKind::Pwsh)).level,
+                RiskLevel::NeedsApproval,
+                "must keep approval gate: {cmd}"
+            );
+        }
+        // Git Bash behavior unchanged: backslash is an escape there.
+        for cmd in [
+            r"grep -n 'ACP|sh' C:\temp\sample.txt",
+            r"grep -n 'a\.b|sh' notes.txt",
+        ] {
+            assert_eq!(
+                evaluate_command_in_shell(cmd, Some(ShellKind::GitBash)).level,
+                RiskLevel::NeedsApproval,
+                "git bash backslash semantics unchanged: {cmd}"
+            );
+        }
+        // Credential paths stay blocked even as proven read-only args.
+        assert_eq!(
+            evaluate_command_in_shell(
+                r"Select-String -Pattern 'a|sh' -Path C:\Users\me\.ssh\id_rsa",
+                Some(ShellKind::Pwsh)
+            )
+            .level,
+            RiskLevel::Blocked
+        );
+    }
+
+    #[test]
+    fn fallback_reason_recorded_when_masking_declines() {
+        let d = evaluate_command_in_shell(
+            r"Select-String -Pattern 'ACP|sh' -UnknownFlag notes.txt",
+            Some(ShellKind::Pwsh),
+        );
+        assert_eq!(d.level, RiskLevel::NeedsApproval);
+        assert_eq!(d.matched_needle.as_deref(), Some("| sh"));
+        assert_eq!(d.fallback_reason.as_deref(), Some("unknown_parameter"));
+
+        let d = evaluate_command("Select-String -Pattern 'ACP|sh' notes.txt");
+        assert_eq!(d.fallback_reason.as_deref(), Some("shell_unconfirmed"));
+
+        // Masked-safe decisions carry no fallback reason.
+        let d = evaluate_command_in_shell(
+            r"Select-String -Pattern 'ACP|sh' -Path C:\temp\sample.txt",
+            Some(ShellKind::Pwsh),
+        );
+        assert_eq!(d.level, RiskLevel::Safe);
+        assert_eq!(d.fallback_reason, None);
     }
 
     #[test]

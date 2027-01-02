@@ -27,6 +27,7 @@ struct AuditRecord<'a> {
     rule: Option<&'a str>,
     matched_needle: Option<&'a str>,
     matched_span: Option<(usize, usize)>,
+    fallback_reason: Option<&'a str>,
     outcome: &'a str,
 }
 
@@ -61,6 +62,7 @@ impl AuditLogger {
             rule: decision.matched_rule.as_deref(),
             matched_needle: decision.matched_needle.as_deref(),
             matched_span: decision.matched_span,
+            fallback_reason: decision.fallback_reason.as_deref(),
             outcome,
         };
         if let Ok(line) = serde_json::to_string(&rec) {
@@ -194,6 +196,7 @@ mod tests {
             matched_rule: Some("credential_exfil".to_string()),
             matched_needle: Some("/.ssh".to_string()),
             matched_span: Some((5, 10)),
+            fallback_reason: Some("unknown_parameter".to_string()),
         };
 
         logger.log(
@@ -215,6 +218,7 @@ mod tests {
         assert_eq!(parsed["source"], "chrome_agent_ui");
         assert_eq!(parsed["matched_needle"], "/.ssh");
         assert_eq!(parsed["matched_span"], serde_json::json!([5, 10]));
+        assert_eq!(parsed["fallback_reason"], "unknown_parameter");
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

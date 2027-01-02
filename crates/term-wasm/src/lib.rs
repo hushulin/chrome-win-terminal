@@ -15,7 +15,7 @@ pub fn strip_ansi_text(raw: &str) -> String {
 pub fn preview_command_risk_json(command: &str) -> String {
     let decision = policy::evaluate_command(command);
     serde_json::to_string(&decision).unwrap_or_else(|_| {
-        r#"{"level":"needs_approval","reason":"serialization error","matched_rule":null,"matched_needle":null,"matched_span":null}"#
+        r#"{"level":"needs_approval","reason":"serialization error","matched_rule":null,"matched_needle":null,"matched_span":null,"fallback_reason":null}"#
             .to_string()
     })
 }
