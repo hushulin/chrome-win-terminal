@@ -1,4 +1,5 @@
 use crate::auth::AuthConfig;
+use crate::executions::{ExecutionRegistry, SubmitReq};
 use crate::pty_session::SessionManager;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
@@ -17,6 +18,7 @@ pub struct AppState {
     pub auth: AuthConfig,
     pub sessions: SessionManager,
     pub web_dir: PathBuf,
+    pub executions: ExecutionRegistry,
 }
 
 #[derive(Deserialize, Default)]
@@ -85,6 +87,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/sessions/:id/interrupt", post(interrupt_session))
         .route("/api/sessions/:id/resize", post(resize_session))
         .route("/api/sessions/:id/lock", post(lock_session))
+        .route("/api/executions", post(submit_execution))
+        .route("/api/executions/:id", get(get_execution))
+        .route("/api/executions/:id/events", get(get_execution_events))
+        .route("/api/executions/:id/cancel", post(cancel_execution))
         .route("/ws/sessions/:id", get(ws_session))
         .with_state(state)
 }
@@ -229,6 +235,20 @@ async fn delete_session(
     if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
+    if state
+        .sessions
+        .get(&id)
+        .map(|s| s.managed_by().is_some())
+        .unwrap_or(false)
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                error: "Session is managed by an executions client.".to_string(),
+            }),
+        )
+            .into_response();
+    }
     if state.sessions.remove(&id) {
         Json(serde_json::json!({ "deleted": true })).into_response()
     } else {
@@ -283,6 +303,15 @@ async fn interrupt_session(
         )
             .into_response();
     };
+    if sess.managed_by().is_some() {
+        return (
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                error: "Session is managed by an executions client.".to_string(),
+            }),
+        )
+            .into_response();
+    }
     let sess_clone = Arc::clone(&sess);
     let res = tokio::task::spawn_blocking(move || sess_clone.interrupt())
         .await
@@ -351,7 +380,131 @@ async fn lock_session(
         )
             .into_response();
     };
+    if sess.managed_by().is_some() {
+        return (
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                error: "Session is managed by an executions client.".to_string(),
+            }),
+        )
+            .into_response();
+    }
     Json(sess.set_agent_lock(req.locked)).into_response()
+}
+
+fn execution_client(state: &AppState, headers: &HeaderMap) -> Result<String, Response> {
+    check_auth(state, headers)?;
+    if !state.executions.is_enabled() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError {
+                error: "executions interface is disabled".to_string(),
+            }),
+        )
+            .into_response());
+    }
+    state.executions.authenticate(headers).ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(ApiError {
+                error: "valid client credential required".to_string(),
+            }),
+        )
+            .into_response()
+    })
+}
+
+async fn submit_execution(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SubmitReq>,
+) -> Response {
+    let client = match execution_client(&state, &headers) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match state.executions.submit(&client, req, &state.sessions) {
+        Ok((view, created)) => {
+            let status = if created {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            (status, Json(view)).into_response()
+        }
+        Err((status, error)) => (status, Json(ApiError { error })).into_response(),
+    }
+}
+
+async fn get_execution(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let client = match execution_client(&state, &headers) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match state.executions.get(&client, &id) {
+        Some(view) => Json(view).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(ApiError {
+                error: "execution not found".to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct EventsQuery {
+    after: Option<u64>,
+}
+
+async fn get_execution_events(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<EventsQuery>,
+) -> Response {
+    let client = match execution_client(&state, &headers) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match state.executions.events(&client, &id, q.after.unwrap_or(0)) {
+        Some((events, gap)) => {
+            Json(serde_json::json!({ "events": events, "gap": gap })).into_response()
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(ApiError {
+                error: "execution not found".to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn cancel_execution(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let client = match execution_client(&state, &headers) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match state.executions.cancel(&client, &id, &state.sessions) {
+        Some(view) => Json(view).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(ApiError {
+                error: "execution not found".to_string(),
+            }),
+        )
+            .into_response(),
+    }
 }
 
 async fn ws_session(
@@ -615,10 +768,12 @@ mod tests {
             std::env::temp_dir().join(format!("cwt-routes-test-{}", uuid::Uuid::new_v4().simple()));
         let audit = crate::approval::AuditLogger::new(tmp_dir.clone(), true);
         let sessions = SessionManager::new(tmp_dir.clone(), tmp_dir.clone(), audit.clone());
+        let executions = ExecutionRegistry::disabled(audit.clone());
         let state = Arc::new(AppState {
             auth: AuthConfig,
             sessions,
             web_dir: tmp_dir.clone(),
+            executions,
         });
         (state, tmp_dir, audit)
     }
@@ -743,6 +898,48 @@ mod tests {
         .await;
         assert_eq!(resp_missing.status(), StatusCode::NOT_FOUND);
 
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+    #[tokio::test]
+    async fn api_lock_session_conflicts_while_managed_and_works_when_unmanaged() {
+        let (state, tmp_dir, audit) = build_test_state();
+        let (sess, _, _) = crate::pty_session::tests::build_mock_session_with_owner(
+            "s-lock",
+            None,
+            ShellKind::Pwsh,
+            audit,
+        );
+        state
+            .sessions
+            .insert_for_test("s-lock".to_string(), Arc::clone(&sess));
+        // Unmanaged: controller freeze/release via the real route.
+        let resp = lock_session(
+            State(Arc::clone(&state)),
+            Path("s-lock".to_string()),
+            HeaderMap::new(),
+            Json(LockReq { locked: true }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = lock_session(
+            State(Arc::clone(&state)),
+            Path("s-lock".to_string()),
+            HeaderMap::new(),
+            Json(LockReq { locked: false }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        // Managed: freeze/release stays closed (409) by design; it is
+        // an activation gate, not an unauthorized control path.
+        sess.try_bind_managed("pb", "exec-1").unwrap();
+        let resp = lock_session(
+            State(state),
+            Path("s-lock".to_string()),
+            HeaderMap::new(),
+            Json(LockReq { locked: true }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

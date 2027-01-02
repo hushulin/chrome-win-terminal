@@ -54,3 +54,45 @@ The Agent Control Surface shows a **History** section for the current session: t
 - Daemon binds strictly to `127.0.0.1` and has no auth token: it runs on a controlled local machine, and plain URLs make tab sharing trivial.
 - Every REST and WebSocket request must carry a loopback `Host` (`127.0.0.1` / `localhost`, blocks DNS rebinding) and, when present, a loopback `http://` `Origin` (blocks drive-by web pages from POSTing to the daemon). Non-browser local clients without an `Origin` are allowed.
 - Toggle **Agent Mode: LOCKED** in the top bar whenever you want to temporarily freeze web/agent command submissions while keeping manual terminal typing active.
+
+## Executions API (MVP-1, default closed)
+
+Controlled machine interface for a future PB shell backend (Issue #16).
+**Production builds provision no clients, so all `/api/executions*`
+endpoints return `503` until a separately approved provisioning step.**
+Tests use synthetic credentials only; no long-term credential is created
+or stored by this code.
+
+Contract (when provisioned): `POST /api/executions` with a per-client
+Bearer credential (identity derived from the credential, never from the
+body), `{idempotency_key, session_id, command, turn_ref?, timeout_secs?,
+approval_expiry_secs?}`; `GET /api/executions/:id`;
+`GET /api/executions/:id/events?after=<seq>` (bounded, `gap: true` when
+early events were evicted); `POST /api/executions/:id/cancel`.
+States: `submitted → classifying → (blocked | awaiting_approval →
+denied/expired) → running → (exited | cancelled | deadline_exceeded |
+outcome_unknown | failed)`. Terminal states are written once.
+
+Guarantees: policy classification and native approval are unchanged
+(Blocked never runs; NeedsApproval still needs the native dialog;
+cancelled/expired approvals never execute, re-validated after approval);
+a bound session is isolated from legacy UI/WS writes; same idempotency
+key + same payload returns the original execution, different payload
+conflicts; daemon restart recovers non-terminal executions as
+`outcome_unknown` and never replays them; interrupt without proof of
+termination is `outcome_unknown`, never a fake kill. The journal is the
+execution fact source: every state is published only after a single
+sequential commit (append + sync, with bounded compaction) succeeds;
+a corrupt/out-of-order/unreadable journal or a failed commit stops new
+work explicitly (`503` / `journal_error`) instead of treating the
+ledger as empty. Session ownership is bound to one execution id, so a
+previous execution's cancel can never interrupt the next. All PTY
+writes and ownership transitions (bind/release/interrupt/prechecked
+submit) share one IO gate, so an ownership check and its write are a
+single timing: a cancel after submit claim but before the payload
+write refuses the late write, and a late interrupt cannot land on
+the next execution. Controller freeze/release (`/lock`) is available
+only while a session is unmanaged; while managed it returns `409`
+by design and remains an activation gate. Lifecycle audit
+(no credentials, no command text) goes to `executions.jsonl` beside
+`audit.jsonl`.

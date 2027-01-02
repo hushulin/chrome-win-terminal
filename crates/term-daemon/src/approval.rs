@@ -12,7 +12,13 @@ use term_core::PolicyDecision;
 #[derive(Clone)]
 pub struct AuditLogger {
     path: PathBuf,
+    dir: PathBuf,
     headless_deny: bool,
+    /// Test-only injectable approval: (delay_ms, result). Lets
+    /// executions tests exercise cancel/expiry during the approval
+    /// wait without a native dialog. Never set in production.
+    #[cfg(test)]
+    test_approval: Option<(u64, bool)>,
 }
 
 #[derive(Serialize)]
@@ -35,8 +41,11 @@ impl AuditLogger {
     pub fn new(state_dir: PathBuf, headless_deny: bool) -> Self {
         let _ = fs::create_dir_all(&state_dir);
         Self {
+            dir: state_dir.clone(),
             path: state_dir.join("audit.jsonl"),
             headless_deny,
+            #[cfg(test)]
+            test_approval: None,
         }
     }
 
@@ -76,6 +85,29 @@ impl AuditLogger {
         }
     }
 
+    /// Append one executions-lifecycle record (bounded, no credentials,
+    /// no command text) to executions.jsonl beside audit.jsonl.
+    pub fn log_execution(&self, record: &serde_json::Value) {
+        if let Ok(line) = serde_json::to_string(record) {
+            if line.len() > 4096 {
+                return;
+            }
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.dir.join("executions.jsonl"))
+            {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_test_approval(mut self, delay_ms: u64, result: bool) -> Self {
+        self.test_approval = Some((delay_ms, result));
+        self
+    }
+
     /// Pop a native OS confirmation dialog that browser extensions cannot click.
     pub async fn request_native_approval(
         &self,
@@ -86,6 +118,11 @@ impl AuditLogger {
         command: String,
         reason: String,
     ) -> bool {
+        #[cfg(test)]
+        if let Some((delay_ms, result)) = self.test_approval {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            return result;
+        }
         if self.headless_deny {
             return false;
         }
