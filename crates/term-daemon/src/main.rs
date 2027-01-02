@@ -1,5 +1,6 @@
 mod approval;
 mod auth;
+mod command_policy;
 mod executions;
 mod pty_session;
 mod routes;

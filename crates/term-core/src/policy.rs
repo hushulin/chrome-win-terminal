@@ -3,6 +3,9 @@
 
 use crate::{PolicyDecision, RiskLevel, ShellKind};
 
+#[cfg(test)]
+mod pwsh_evidence;
+
 struct Rule {
     id: &'static str,
     level: RiskLevel,

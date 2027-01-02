@@ -8,6 +8,7 @@
 //! cancelled/expired approval never executes.
 
 use crate::approval::AuditLogger;
+use crate::command_policy::classify_submission;
 use crate::pty_session::{PrecheckedError, PtySession, SessionManager};
 use axum::http::{HeaderMap, StatusCode};
 use chrono::Utc;
@@ -16,7 +17,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use term_core::policy::evaluate_command_in_shell;
 use term_core::RiskLevel;
 use tokio::sync::Notify;
 
@@ -947,7 +947,7 @@ impl ExecutionRegistry {
         if !self.transition(&id, ExecutionState::Classifying, None, None, None) {
             return;
         }
-        let decision = evaluate_command_in_shell(command.trim(), Some(snap.shell));
+        let decision = classify_submission(&command, snap.shell);
         let rule = decision.matched_rule.clone();
         match decision.level {
             RiskLevel::Blocked => {
