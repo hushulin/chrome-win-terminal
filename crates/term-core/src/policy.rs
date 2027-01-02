@@ -519,29 +519,44 @@ fn validate_pwsh_unquoted_token(token: &str) -> Result<(), &'static str> {
 /// in any other parameter (e.g. a regex `-Pattern`) the original
 /// v0.1.8 conservative gate applies.
 const PATH_FLAGS: &[&str] = &["-path", "-literalpath"];
-/// Known flags that consume the following token as their value.
-const VALUE_FLAGS: &[&str] = &[
-    "-pattern",
-    "-path",
-    "-literalpath",
-    "-encoding",
-    "-context",
-    "-include",
-    "-exclude",
-    "-filter",
-    "-depth",
-    "-totalcount",
-    "-tail",
-    "-head",
-    "-format",
-    "-date",
-    "-uformat",
-    "-displayhint",
-    "-name",
-    "-id",
-    "-property",
-    "-groupby",
-];
+/// Flags that consume the following token as their value, per command.
+/// A global list would misread e.g. Get-ChildItem's `-Name` switch as
+/// Get-Process's `-Name` value flag, so binding is command-specific;
+/// anything unlisted is treated as a switch and a following backslash
+/// positional must still prove its own path role below.
+fn value_flags(command: &str) -> &'static [&'static str] {
+    match command {
+        "select-string" => &[
+            "-pattern",
+            "-path",
+            "-literalpath",
+            "-encoding",
+            "-context",
+            "-include",
+            "-exclude",
+        ],
+        "get-childitem" | "ls" | "dir" => &[
+            "-path",
+            "-literalpath",
+            "-filter",
+            "-include",
+            "-exclude",
+            "-depth",
+        ],
+        "get-content" | "cat" => &[
+            "-path",
+            "-literalpath",
+            "-encoding",
+            "-totalcount",
+            "-tail",
+            "-head",
+        ],
+        "get-date" => &["-format", "-date", "-uformat", "-displayhint"],
+        "get-process" => &["-name", "-id"],
+        "format-table" | "format-list" | "format-wide" => &["-property", "-groupby"],
+        _ => &[],
+    }
+}
 
 /// Validate a quoted PowerShell path literal: plain local path shape,
 /// optional drive letter, ordinary filename characters and spaces.
@@ -641,6 +656,8 @@ fn mask_readonly_literal_args(
         // path is only proven once -Pattern was given explicitly.
         let mut prev_flag: Option<&str> = None;
         let mut seen_pattern = false;
+        let mut path_bound = false;
+        let mut positional_index = 0usize;
         for arg in args {
             let text = &normalized[arg.start..arg.end];
             let explicit_flag = if !arg.prefix.is_empty() {
@@ -650,11 +667,21 @@ fn mask_readonly_literal_args(
             } else {
                 None
             };
-            let positional_path = prev_flag.is_none()
+            let is_positional = prev_flag.is_none()
                 && explicit_flag.is_none()
+                && !(arg.quoted.is_none() && text.starts_with('-') && text.len() > 1);
+            // Only the first positional binds Path for these commands
+            // (Get-ChildItem's second positional binds -Filter, extra
+            // positionals are unproven); Select-String's Path is the
+            // positional after -Pattern, explicit or positional. Once
+            // Path is bound, further positionals are never proven paths.
+            let positional_path = is_positional
+                && !path_bound
                 && match command_name {
-                    "get-content" | "get-childitem" | "ls" | "dir" | "cat" => true,
-                    "select-string" => seen_pattern,
+                    "get-content" | "get-childitem" | "ls" | "dir" | "cat" => positional_index == 0,
+                    "select-string" => {
+                        (seen_pattern && positional_index == 0) || positional_index == 1
+                    }
                     _ => false,
                 };
             let path_role = explicit_flag.is_some_and(|f| PATH_FLAGS.contains(&f))
@@ -679,11 +706,25 @@ fn mask_readonly_literal_args(
                     None
                 }
             });
-            if this_flag == Some("-pattern") {
+            if this_flag == Some("-pattern")
+                && command_name == "select-string"
+                && (explicit_flag.is_some() || prev_flag.is_none())
+            {
                 seen_pattern = true;
             }
+            if explicit_flag.is_some_and(|f| PATH_FLAGS.contains(&f))
+                || prev_flag.is_some_and(|f| PATH_FLAGS.contains(&f))
+                || positional_path
+            {
+                path_bound = true;
+            }
+            if is_positional {
+                positional_index += 1;
+            }
             prev_flag = match this_flag {
-                Some(f) if explicit_flag.is_none() && VALUE_FLAGS.contains(&f) => Some(f),
+                Some(f) if explicit_flag.is_none() && value_flags(command_name).contains(&f) => {
+                    Some(f)
+                }
                 _ => None,
             };
             if let Some((qs, qe)) = arg.quoted {
@@ -1195,6 +1236,11 @@ mod tests {
             r"Select-String 'C:\\temp\\sample.txt' -Pattern 'a|sh'",
             // Provider-qualified path is not proven local file data.
             r"Select-String -Pattern 'a|sh' -Path 'HKLM:\\Software\\x.txt'",
+            // Uncertain positional binding: second positional / Path
+            // already bound is not a proven path role.
+            r"Get-ChildItem C:\\temp 'a\\b|sh'",
+            r"Select-String -Pattern 'a|sh' -Path C:\\temp\\a.txt 'b\\c|sh'",
+            r"Get-Content -Path C:\\temp\\a.txt 'b\\c|sh'",
             // Compound syntax / real pipeline after the path still gates.
             r"Select-String -Pattern 'a|b' C:\temp\sample.txt | sh",
             r"Select-String -Pattern 'a|sh' C:\temp\sample.txt; ls",
