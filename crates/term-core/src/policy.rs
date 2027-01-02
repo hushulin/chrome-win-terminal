@@ -342,6 +342,10 @@ struct Token {
     quoted: Option<(usize, usize)>,
     /// Text before the quote (e.g. `-pattern:`), empty for plain tokens.
     prefix: String,
+    /// Token (quoted content or plain text) contains a backslash. In
+    /// PowerShell this is only proven literal in a file-path parameter
+    /// role; the caller checks the role, tokenization alone cannot.
+    has_backslash: bool,
 }
 
 /// Tokenize one pipeline segment. `Err(reason)` on compound/dynamic
@@ -365,6 +369,7 @@ fn tokenize_segment(
         let start = i;
         let mut quoted = None;
         let mut prefix = String::new();
+        let mut has_backslash = false;
         while i < bytes.len() && bytes[i] != b' ' {
             let ch = segment[i..].chars().next().ok_or("parse_uncertainty")?;
             if ch == '\'' || ch == '"' {
@@ -388,6 +393,9 @@ fn tokenize_segment(
                     // regex escape; backtick is the escape), so it is
                     // allowed only there; Git Bash keeps the original
                     // rejection because backslash escapes there.
+                    if c == '\\' {
+                        has_backslash = true;
+                    }
                     if matches!(c, '$' | '`')
                         || (c == '\\' && shell != ShellKind::Pwsh)
                         || (ch == '"' && c == '!')
@@ -421,6 +429,9 @@ fn tokenize_segment(
                 }
                 break;
             }
+            if ch == '\\' {
+                has_backslash = true;
+            }
             // Shell metacharacters outside quotes: compound/dynamic syntax.
             // A backslash is a metacharacter except in PowerShell, where it
             // is only a path separator; the token shape is validated below.
@@ -452,14 +463,12 @@ fn tokenize_segment(
             }
             i += ch.len_utf8();
         }
-        if quoted.is_none() && shell == ShellKind::Pwsh {
-            validate_pwsh_unquoted_token(&segment[start..i])?;
-        }
         tokens.push(Token {
             start: base + start,
             end: base + i,
             quoted,
             prefix,
+            has_backslash,
         });
     }
     Ok(tokens)
@@ -500,6 +509,57 @@ fn validate_pwsh_unquoted_token(token: &str) -> Result<(), &'static str> {
         .chars()
         .all(|c| c.is_alphanumeric() || matches!(c, '\\' | '/' | '.' | '_' | '-' | '+'))
     {
+        return Err("invalid_windows_path");
+    }
+    Ok(())
+}
+
+/// Flags whose value is a file-system path. A PowerShell backslash is
+/// only proven literal data in this role (or a proven positional path);
+/// in any other parameter (e.g. a regex `-Pattern`) the original
+/// v0.1.8 conservative gate applies.
+const PATH_FLAGS: &[&str] = &["-path", "-literalpath"];
+/// Known flags that consume the following token as their value.
+const VALUE_FLAGS: &[&str] = &[
+    "-pattern",
+    "-path",
+    "-literalpath",
+    "-encoding",
+    "-context",
+    "-include",
+    "-exclude",
+    "-filter",
+    "-depth",
+    "-totalcount",
+    "-tail",
+    "-head",
+    "-format",
+    "-date",
+    "-uformat",
+    "-displayhint",
+    "-name",
+    "-id",
+    "-property",
+    "-groupby",
+];
+
+/// Validate a quoted PowerShell path literal: plain local path shape,
+/// optional drive letter, ordinary filename characters and spaces.
+/// Provider-qualified (`HKLM:\...`), UNC, and other shapes fall back.
+fn validate_pwsh_quoted_path(content: &str) -> Result<(), &'static str> {
+    if content.starts_with("\\\\") || content.starts_with("//") {
+        return Err("unc_path");
+    }
+    let path = match content.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => &content[2..],
+        _ => content,
+    };
+    if path.is_empty() || path.contains(':') {
+        return Err("invalid_windows_path");
+    }
+    if !path.chars().all(|c| {
+        c.is_alphanumeric() || matches!(c, '\\' | '/' | '.' | '_' | '-' | '+' | ' ')
+    }) {
         return Err("invalid_windows_path");
     }
     Ok(())
@@ -570,8 +630,61 @@ fn mask_readonly_literal_args(
         }
         let flags = readonly_command_flags(shell, &normalized[command.start..command.end])
             .ok_or("unknown_command")?;
+        let command_name = &normalized[command.start..command.end];
+        if command.has_backslash {
+            return Err("backslash_outside_path_parameter");
+        }
+        // Parameter-role tracking: a backslash is only proven literal in
+        // an explicit path flag value or a proven positional path.
+        // Select-String's first positional binds -Pattern, so a positional
+        // path is only proven once -Pattern was given explicitly.
+        let mut prev_flag: Option<&str> = None;
+        let mut seen_pattern = false;
         for arg in args {
             let text = &normalized[arg.start..arg.end];
+            let explicit_flag = if !arg.prefix.is_empty() {
+                Some(arg.prefix.trim_end_matches([':', '=']))
+            } else if arg.quoted.is_none() && text.starts_with('-') && text.contains(':') {
+                Some(text.split(':').next().unwrap_or(text))
+            } else {
+                None
+            };
+            let positional_path = prev_flag.is_none()
+                && explicit_flag.is_none()
+                && match command_name {
+                    "get-content" | "get-childitem" | "ls" | "dir" | "cat" => true,
+                    "select-string" => seen_pattern,
+                    _ => false,
+                };
+            let path_role = explicit_flag.is_some_and(|f| PATH_FLAGS.contains(&f))
+                || prev_flag.is_some_and(|f| PATH_FLAGS.contains(&f))
+                || positional_path;
+            if shell == ShellKind::Pwsh && arg.has_backslash {
+                if !path_role {
+                    return Err("backslash_outside_path_parameter");
+                }
+                match arg.quoted {
+                    Some((qs, qe)) => {
+                        validate_pwsh_quoted_path(&normalized[qs + 1..qe - 1])?;
+                    }
+                    None => validate_pwsh_unquoted_token(text)?,
+                }
+            }
+            // Advance role state for the next token.
+            let this_flag = explicit_flag.or_else(|| {
+                if arg.quoted.is_none() && text.starts_with('-') && text.len() > 1 {
+                    Some(text.split(['=', ':']).next().unwrap_or(text))
+                } else {
+                    None
+                }
+            });
+            if this_flag == Some("-pattern") {
+                seen_pattern = true;
+            }
+            prev_flag = match this_flag {
+                Some(f) if explicit_flag.is_none() && VALUE_FLAGS.contains(&f) => Some(f),
+                _ => None,
+            };
             if let Some((qs, qe)) = arg.quoted {
                 // Quoted literal must be a positional value or the value
                 // of a known flag (`-pattern:'...'`, `--regexp='...'`).
@@ -1046,7 +1159,6 @@ mod tests {
             r"Select-String -Pattern 'ACP|sh' -Path 'C:\Program Files\sample.txt'",
             r#"Select-String -Pattern "ACP|sh" -Path "C:\Program Files\sample.txt""#,
             r"Select-String -Pattern 'ACP|sh' -Path:C:\temp\sample.txt",
-            r"Select-String -Pattern 'a\.b|sh' notes.txt",
             r"Get-Content 'C:\Program Files\notes.txt' | Select-String -Pattern 'x|bash'",
             r"Get-ChildItem -Path C:\temp\docs | Select-String -Pattern 'x|powershell'",
             r"Select-String -Pattern 'ACP|sh' .\docs\notes.txt",
@@ -1074,6 +1186,14 @@ mod tests {
             // Unknown command / parameter with a Windows path still gates.
             r"some-tool 'a|sh' C:\temp\sample.txt",
             r"Select-String -Pattern 'a|sh' -UnknownFlag C:\temp\sample.txt",
+            // Non-path parameter role: regex backslash is not a path, so
+            // the original conservative gate applies (v0.1.8 behavior).
+            r"Select-String -Pattern 'a\.b|sh' notes.txt",
+            r"Select-String -Pattern 'ACP|sh' -Encoding 'a\\b|sh' notes.txt",
+            r"Get-Date -Format 'yyyy\\MM|sh'",
+            r"Select-String 'C:\\temp\\sample.txt' -Pattern 'a|sh'",
+            // Provider-qualified path is not proven local file data.
+            r"Select-String -Pattern 'a|sh' -Path 'HKLM:\\Software\\x.txt'",
             // Compound syntax / real pipeline after the path still gates.
             r"Select-String -Pattern 'a|b' C:\temp\sample.txt | sh",
             r"Select-String -Pattern 'a|sh' C:\temp\sample.txt; ls",
