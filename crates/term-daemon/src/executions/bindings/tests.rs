@@ -419,3 +419,88 @@ async fn invalidation_between_reservation_and_write_refuses_dispatch() {
     assert!(sink.lock().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(tmp);
 }
+
+#[tokio::test]
+async fn stalled_claim_does_not_block_invalidation_or_release_unknown_owner() {
+    use crate::pty_session::tests::{block_writer, simulate_eof};
+    for action in ["revoke", "kill", "remove", "eof"] {
+        let (reg, sessions, tmp, _, _) = setup(vec![client("a", "one", &["x"])], None);
+        let (anchor, other, killed) =
+            build_mock_session_with_owner("root", Some("Eric"), ShellKind::Pwsh, reg.audit.clone());
+        sessions.insert_for_test("root".into(), anchor.clone());
+        let sink = provision(&reg, "a", "x", Some(&anchor));
+        let binding = reg.bind("a", attach("Eric"), &sessions).unwrap();
+        let dedicated = sessions.get_for_execution("x").unwrap();
+        let (entered, release) = block_writer(&dedicated, sink.clone());
+        let mut request = bound_request(&binding, "claimed", "echo original");
+        request.timeout_secs = Some(1);
+        let (view, _) = reg.submit("a", request, &sessions).unwrap();
+        let id = view.execution_id;
+        tokio::time::timeout(Duration::from_secs(2), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        let target = dedicated.clone();
+        let manager = sessions.clone();
+        let invalidate = tokio::task::spawn_blocking(move || match action {
+            "kill" => target.kill(),
+            "remove" => assert!(manager.remove("root")),
+            "eof" => simulate_eof(&anchor),
+            _ => target.revoke_binding(),
+        });
+        tokio::time::timeout(Duration::from_secs(2), invalidate)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while dedicated.generation_live() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            killed.load(std::sync::atomic::Ordering::SeqCst),
+            action == "remove"
+        );
+        assert!(reg.bind("a", resume(&binding), &sessions).is_err());
+        assert!(reg
+            .submit(
+                "a",
+                bound_request(&binding, "later", "echo later"),
+                &sessions
+            )
+            .is_err());
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            wait_state(&reg, "a", &id, ExecutionState::OutcomeUnknown),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            dedicated.managed_execution_id().as_deref(),
+            Some(id.as_str())
+        );
+        assert!(sink.lock().unwrap().is_empty());
+        assert!(!dedicated.release_managed(&id));
+        assert!(dedicated.interrupt_managed(&id).is_err());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sink.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            reg.get("a", &id).unwrap().state,
+            ExecutionState::OutcomeUnknown
+        );
+        assert_eq!(
+            dedicated.managed_execution_id().as_deref(),
+            Some(id.as_str())
+        );
+        assert!(other.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+}

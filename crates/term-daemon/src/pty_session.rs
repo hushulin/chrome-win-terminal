@@ -475,29 +475,25 @@ impl PtyResizer for Box<dyn MasterPty + Send> {
 // original anchor at publication. No lookup by name or mutable ownership.
 #[derive(Clone, Default)]
 struct Generation {
-    revoked: Arc<std::sync::RwLock<bool>>,
-    anchor: Option<Arc<std::sync::RwLock<bool>>>,
+    revoked: Arc<std::sync::atomic::AtomicBool>,
+    anchor: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Generation {
-    // Nonblocking because reservation may hold the execution registry lock.
-    // Guards live through the reservation or physical write, never approval.
-    fn acquire(&self) -> Result<impl Sized + '_, String> {
-        let stale = || "Binding generation unavailable".to_string();
-        let anchor = self
-            .anchor
-            .as_ref()
-            .map(|g| g.try_read().map_err(|_| stale()))
-            .transpose()?;
-        let own = self.revoked.try_read().map_err(|_| stale())?;
-        if *own || anchor.as_deref() == Some(&true) {
-            return Err(stale());
+    // Flags are monotonic and never reused. In the SeqCst order a successful
+    // check linearizes at its first load: the second flag, if still clear,
+    // was necessarily clear then too. Invalidation never waits for a writer.
+    fn check(&self) -> Result<(), String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.revoked.load(SeqCst) || self.anchor.as_ref().is_some_and(|a| a.load(SeqCst)) {
+            return Err("Binding generation unavailable".into());
         }
-        Ok((anchor, own))
+        Ok(())
     }
 
     fn invalidate(&self) {
-        *self.revoked.write().unwrap_or_else(|e| e.into_inner()) = true;
+        self.revoked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -535,7 +531,7 @@ impl PtySession {
     }
 
     pub(crate) fn generation_live(&self) -> bool {
-        self.generation.acquire().is_ok()
+        self.generation.check().is_ok()
     }
 
     pub(crate) fn revoke_binding(&self) {
@@ -625,7 +621,15 @@ impl PtySession {
         // Ownership check and Ctrl+C write are one gated timing:
         // bind/release/prechecked-submit cannot interleave, so a late
         // interrupt can never land on the next execution.
-        let _gate = lock_recover(&self.io_gate, "session.interrupt_managed.gate");
+        let _gate = if self.dedicated {
+            // A claimed write may be stalled. Cancellation is already recorded
+            // by the registry; its driver handles completion or unknown outcome.
+            self.io_gate
+                .try_lock()
+                .map_err(|_| "Dedicated IO pending".to_string())?
+        } else {
+            lock_recover(&self.io_gate, "session.interrupt_managed.gate")
+        };
         let running = {
             let mut guard = lock_recover(&self.inner, "session.interrupt_managed.state");
             if guard.state == CommandState::Exited {
@@ -648,7 +652,13 @@ impl PtySession {
         if !running {
             return Ok(());
         }
-        let mut writer = lock_recover(&self.writer, "session.interrupt_managed.io");
+        let mut writer = if self.dedicated {
+            self.writer
+                .try_lock()
+                .map_err(|_| "Dedicated write pending".to_string())?
+        } else {
+            lock_recover(&self.writer, "session.interrupt_managed.io")
+        };
         writer
             .write_all(b"\x03")
             .and_then(|_| writer.flush())
@@ -679,6 +689,9 @@ impl PtySession {
     /// (or a submit that never persisted), never by legacy callers.
     pub fn release_managed(&self, execution_id: &str) -> bool {
         let _gate = lock_recover(&self.io_gate, "session.release_managed.gate");
+        if self.dedicated && self.writer.try_lock().is_err() {
+            return false;
+        }
         let mut guard = lock_recover(&self.inner, "session.release_managed");
         match &guard.managed_by {
             Some(owner) if owner.execution_id == execution_id => {
@@ -700,8 +713,14 @@ impl PtySession {
         client_id: &str,
         execution_id: &str,
     ) -> Result<SessionSnapshot, String> {
-        let _gate = lock_recover(&self.io_gate, "session.try_bind_managed.gate");
-        let _generation = self.generation.acquire()?;
+        let _gate = if self.dedicated {
+            self.io_gate
+                .try_lock()
+                .map_err(|_| "Dedicated IO pending".to_string())?
+        } else {
+            lock_recover(&self.io_gate, "session.try_bind_managed.gate")
+        };
+        self.generation.check()?;
         let mut guard = lock_recover(&self.inner, "session.try_bind_managed");
         if let Some(owner) = &guard.managed_by {
             if owner.client_id != client_id || owner.execution_id != execution_id {
@@ -764,10 +783,11 @@ impl PtySession {
         let gate = Arc::clone(&self.io_gate);
         let client_id = client_id.to_string();
         let execution_id = execution_id.to_string();
+        let dedicated = self.dedicated;
         let generation = self.generation.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        let worker = tokio::task::spawn_blocking(move || {
             let _gate = lock_recover(&gate, "session.run_prechecked.gate");
-            let _generation = generation.acquire().map_err(PrecheckedError::NotExecuted)?;
+            generation.check().map_err(PrecheckedError::NotExecuted)?;
             // Total deadline is fixed at request receipt; time spent
             // waiting for io_gate counts. Expired here = no new write.
             if Instant::now() >= deadline {
@@ -776,7 +796,7 @@ impl PtySession {
                 ));
             }
             let trimmed = command.trim().to_string();
-            let (shell, run_id) = {
+            let (payload, run_id, mut output) = {
                 let mut guard = lock_recover(&inner, "session.run_prechecked.mark");
                 if !guard
                     .managed_by
@@ -800,6 +820,18 @@ impl PtySession {
                         "Session is not idle/unlocked for managed execution.".to_string(),
                     ));
                 }
+                let payload = command_payload(guard.shell, &trimmed);
+                let output = writer
+                    .try_lock()
+                    .map_err(|_| PrecheckedError::NotExecuted("Writer unavailable".into()))?;
+                if Instant::now() >= deadline {
+                    return Err(PrecheckedError::NotExecuted(
+                        "Expired before dispatch".into(),
+                    ));
+                }
+                // Irrevocable dispatch claim. Later invalidation cannot retract
+                // these bytes, even if the physical write has not returned.
+                generation.check().map_err(PrecheckedError::NotExecuted)?;
                 guard.last_command = Some(trimmed.clone());
                 guard.last_exit_code = None;
                 guard.state = CommandState::Running;
@@ -821,16 +853,21 @@ impl PtySession {
                 guard.active_run_id = Some(id);
                 guard.managed_output_run_id = Some(id);
                 guard.bump_version();
-                (guard.shell, id)
+                (payload, id, output)
             };
-            let payload = command_payload(shell, &trimmed);
+            // Dedicated handles are inaccessible to legacy IO. Only the writer
+            // itself remains exclusive; release and interrupt probe it without
+            // waiting. Ordinary sessions retain their existing gate ordering.
+            if dedicated {
+                drop(_gate);
+            }
             let write_result = {
-                let mut guard = lock_recover(&writer, "session.run_prechecked.write");
-                guard
+                output
                     .write_all(payload.as_bytes())
-                    .and_then(|_| guard.flush())
+                    .and_then(|_| output.flush())
                     .map_err(|e| format!("Failed writing command to PTY: {e}"))
             };
+            drop(output);
             if let Err(err) = write_result {
                 let mut guard = lock_recover(&inner, "session.run_prechecked.write_err");
                 if guard.state == CommandState::Running {
@@ -847,8 +884,18 @@ impl PtySession {
                 return Err(PrecheckedError::WriteUnknown(err));
             }
             Ok(run_id)
-        })
-        .await
+        });
+        // Dropping a blocking task cannot stop a claimed write. Never release
+        // or retry on timeout, even if the worker returns successfully later.
+        let result = if self.dedicated {
+            tokio::time::timeout_at(deadline.into(), worker)
+                .await
+                .map_err(|_| {
+                    PrecheckedError::WriteUnknown("Dedicated dispatch exceeded its deadline".into())
+                })?
+        } else {
+            worker.await
+        }
         .map_err(|e| {
             PrecheckedError::WriteUnknown(format!("Failed writing command to PTY: {e}"))
         })?;
@@ -1238,7 +1285,7 @@ impl SessionManager {
         session: &Arc<PtySession>,
         anchor: Option<&Arc<PtySession>>,
     ) -> bool {
-        let Ok(_generation) = session.generation.acquire() else {
+        if session.generation.check().is_err() {
             return false;
         };
         match (&session.generation.anchor, anchor) {
@@ -1808,6 +1855,52 @@ pub(crate) mod tests {
             audit,
         });
         (session, written, killed)
+    }
+
+    pub(crate) fn simulate_eof(sess: &PtySession) {
+        spawn_pty_reader(
+            Box::new(std::io::empty()),
+            sess.inner.clone(),
+            sess.tx.clone(),
+            sess.generation.clone(),
+        );
+    }
+
+    pub(crate) fn block_writer(
+        sess: &PtySession,
+        sink: Arc<Mutex<Vec<u8>>>,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        struct Stalled {
+            entered: Option<tokio::sync::oneshot::Sender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+            sink: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Write for Stalled {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if let Some(tx) = self.entered.take() {
+                    let _ = tx.send(());
+                    self.release
+                        .recv_timeout(Duration::from_secs(8))
+                        .map_err(std::io::Error::other)?;
+                }
+                self.sink.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (tx, entered) = tokio::sync::oneshot::channel();
+        let (release, rx) = std::sync::mpsc::channel();
+        *sess.writer.lock().unwrap() = Box::new(Stalled {
+            entered: Some(tx),
+            release: rx,
+            sink,
+        });
+        (entered, release)
     }
 
     fn build_mock_session(
