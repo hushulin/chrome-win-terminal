@@ -78,7 +78,8 @@ impl Slot {
             .chain(self.anchor.iter())
             .all(|expected| {
                 let snap = expected.snapshot();
-                snap.state != CommandState::Exited
+                expected.generation_live()
+                    && snap.state != CommandState::Exited
                     && sessions
                         .get_for_execution(&snap.id)
                         .is_some_and(|current| Arc::ptr_eq(&current, expected))

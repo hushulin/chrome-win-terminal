@@ -19,6 +19,8 @@ pub struct AuditLogger {
     /// wait without a native dialog. Never set in production.
     #[cfg(test)]
     test_approval: Option<(u64, bool)>,
+    #[cfg(test)]
+    pub(crate) approval_barrier: Option<std::sync::Arc<tokio::sync::Barrier>>,
 }
 
 #[derive(Serialize)]
@@ -46,6 +48,8 @@ impl AuditLogger {
             headless_deny,
             #[cfg(test)]
             test_approval: None,
+            #[cfg(test)]
+            approval_barrier: None,
         }
     }
 
@@ -120,6 +124,10 @@ impl AuditLogger {
     ) -> bool {
         #[cfg(test)]
         if let Some((delay_ms, result)) = self.test_approval {
+            if let Some(barrier) = &self.approval_barrier {
+                barrier.wait().await;
+                barrier.wait().await;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
             return result;
         }
