@@ -193,6 +193,9 @@ impl ExecutionRegistry {
         }
     }
 
+    /// Provisioning entry point: intentionally unused in production
+    /// until a separate approval wires real clients.
+    #[allow(dead_code)]
     pub fn with_clients(
         clients: Vec<ClientGrant>,
         audit: AuditLogger,
@@ -270,6 +273,7 @@ impl ExecutionRegistry {
         self.audit.log_execution(&rec);
     }
 
+    #[allow(dead_code)]
     fn load_journal(&self) {
         let Some(path) = &self.journal_path else {
             return;
