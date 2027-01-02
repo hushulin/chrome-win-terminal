@@ -592,8 +592,8 @@
 
   async function runAgentCommand() {
     if (!activeSessionId) return;
-    const command = els.cmdInput.value.trim();
-    if (!command) return;
+    const command = els.cmdInput.value;
+    if (!command.trim()) return;
     clearNotice();
     try {
       const snap = await api(`/api/sessions/${encodeURIComponent(activeSessionId)}/run`, {

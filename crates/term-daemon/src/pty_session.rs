@@ -2,6 +2,7 @@
 //! OSC 133/9;9 shell integration, and 16ms output coalescing.
 
 use crate::approval::AuditLogger;
+use crate::command_policy::classify_submission;
 use chrono::Utc;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::collections::hash_map::DefaultHasher;
@@ -14,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use term_core::osc::{AnsiTextCleaner, OscEvent, OscScanner};
-use term_core::policy::evaluate_command_in_shell;
 use term_core::{
     normalize_owner, CommandHistoryEntry, CommandRunStatus, CommandState, RiskLevel, ServerMessage,
     SessionSnapshot, ShellKind, DEFAULT_OWNER,
@@ -913,7 +913,7 @@ impl PtySession {
         }
 
         let submitted_at = Utc::now().to_rfc3339();
-        let decision = evaluate_command_in_shell(&trimmed, Some(shell));
+        let decision = classify_submission(&command, shell);
         match decision.level {
             RiskLevel::Blocked => {
                 self.audit.log(
@@ -2834,6 +2834,13 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn interrupt_and_next_bind_wait_for_blocked_payload_write() {
+        // The IO mutex does not guarantee FIFO wakeups. Exercise each first
+        // waiter separately so release cannot invalidate the owning interrupt.
+        check_blocked_payload(true).await;
+        check_blocked_payload(false).await;
+    }
+
+    async fn check_blocked_payload(interrupt_first: bool) {
         let tmp_dir = std::env::temp_dir().join(format!("cwt-gate-{}", Uuid::new_v4().simple()));
         let audit = AuditLogger::new(tmp_dir.clone(), true);
         let (sess, written, _) =
@@ -2893,28 +2900,35 @@ pub(crate) mod tests {
         // While the payload write is blocked holding the gate, both
         // the interrupt and a next-execution bind must wait; neither
         // may overtake the write or steal ownership mid-write.
-        let s2 = Arc::clone(&sess);
-        let interrupt = std::thread::spawn(move || s2.interrupt_managed("exec-1"));
-        let s3 = Arc::clone(&sess);
-        let bind_next = std::thread::spawn(move || {
-            let released = s3.release_managed("exec-1");
-            (released, s3.try_bind_managed("pb", "exec-2"))
+        let waiting = Arc::clone(&sess);
+        let waiter = std::thread::spawn(move || {
+            if interrupt_first {
+                waiting.interrupt_managed("exec-1").unwrap();
+            }
+            let released = waiting.release_managed("exec-1");
+            let bind = waiting.try_bind_managed("pb", "exec-2");
+            if !interrupt_first {
+                assert!(waiting.interrupt_managed("exec-1").is_err());
+            }
+            (released, bind)
         });
         std::thread::sleep(Duration::from_millis(150));
-        assert!(
-            written.lock().unwrap().is_empty(),
-            "no IO may overtake blocked write"
-        );
+        let blocked = !waiter.is_finished() && written.lock().unwrap().is_empty();
         release_tx.send(()).unwrap();
+        assert!(
+            blocked,
+            "no IO or ownership change may overtake blocked write"
+        );
         submit.await.unwrap().unwrap();
-        interrupt.join().unwrap().unwrap();
-        let (released, bind_result) = bind_next.join().unwrap();
-        // Order in the byte stream: payload first, then exactly one
-        // Ctrl+C for exec-1. Release/bind only proceeded after the
-        // gated IO finished, so no late interrupt hit exec-2.
+        let (released, bind_result) = waiter.join().unwrap();
         let bytes = written.lock().unwrap().clone();
-        assert_eq!(bytes.iter().filter(|b| **b == 0x03).count(), 1);
-        assert_eq!(bytes.last(), Some(&0x03));
+        assert_eq!(
+            bytes.iter().filter(|b| **b == 0x03).count(),
+            usize::from(interrupt_first)
+        );
+        if interrupt_first {
+            assert_eq!(bytes.last(), Some(&0x03));
+        }
         assert!(released);
         // Session is still Running exec-1, so exec-2 cannot bind yet.
         assert!(bind_result.is_err());
