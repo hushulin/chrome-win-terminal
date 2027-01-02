@@ -557,9 +557,10 @@ fn validate_pwsh_quoted_path(content: &str) -> Result<(), &'static str> {
     if path.is_empty() || path.contains(':') {
         return Err("invalid_windows_path");
     }
-    if !path.chars().all(|c| {
-        c.is_alphanumeric() || matches!(c, '\\' | '/' | '.' | '_' | '-' | '+' | ' ')
-    }) {
+    if !path
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '\\' | '/' | '.' | '_' | '-' | '+' | ' '))
+    {
         return Err("invalid_windows_path");
     }
     Ok(())
