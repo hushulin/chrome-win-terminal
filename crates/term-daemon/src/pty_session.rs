@@ -2834,13 +2834,13 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn interrupt_and_next_bind_wait_for_blocked_payload_write() {
-        // The IO mutex does not guarantee FIFO wakeups. Exercise each first
-        // waiter separately so release cannot invalidate the owning interrupt.
-        check_blocked_payload(true).await;
-        check_blocked_payload(false).await;
+        // Keep deterministic coverage of both outcomes as well as real contention.
+        check_blocked_payload(None).await;
+        check_blocked_payload(Some(true)).await;
+        check_blocked_payload(Some(false)).await;
     }
 
-    async fn check_blocked_payload(interrupt_first: bool) {
+    async fn check_blocked_payload(interrupt_first: Option<bool>) {
         let tmp_dir = std::env::temp_dir().join(format!("cwt-gate-{}", Uuid::new_v4().simple()));
         let audit = AuditLogger::new(tmp_dir.clone(), true);
         let (sess, written, _) =
@@ -2900,43 +2900,77 @@ pub(crate) mod tests {
         // While the payload write is blocked holding the gate, both
         // the interrupt and a next-execution bind must wait; neither
         // may overtake the write or steal ownership mid-write.
-        let waiting = Arc::clone(&sess);
-        let waiter = std::thread::spawn(move || {
-            if interrupt_first {
-                waiting.interrupt_managed("exec-1").unwrap();
+        // Each thread must observe the held gate before the writer can resume.
+        // A bounded handshake also lets a failed probe drop the writer's sender.
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let probe = move |session: &PtySession| {
+            assert!(matches!(
+                session.io_gate.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            ready_tx.send(()).unwrap();
+        };
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        let interrupt_probe = probe.clone();
+        let interrupt_session = Arc::clone(&sess);
+        let (interrupt_tx, interrupt_rx) = std::sync::mpsc::channel();
+        let interrupt = std::thread::spawn(move || {
+            interrupt_probe(&interrupt_session);
+            if interrupt_first == Some(false) {
+                first_rx.recv().unwrap();
             }
-            let released = waiting.release_managed("exec-1");
-            let bind = waiting.try_bind_managed("pb", "exec-2");
-            if !interrupt_first {
-                assert!(waiting.interrupt_managed("exec-1").is_err());
+            let result = interrupt_session.interrupt_managed("exec-1");
+            if interrupt_first == Some(true) {
+                interrupt_tx.send(()).unwrap();
             }
-            (released, bind)
+            result
         });
-        std::thread::sleep(Duration::from_millis(150));
-        let blocked = !waiter.is_finished() && written.lock().unwrap().is_empty();
-        release_tx.send(()).unwrap();
-        assert!(
-            blocked,
-            "no IO or ownership change may overtake blocked write"
-        );
-        submit.await.unwrap().unwrap();
-        let (released, bind_result) = waiter.join().unwrap();
-        let bytes = written.lock().unwrap().clone();
-        assert_eq!(
-            bytes.iter().filter(|b| **b == 0x03).count(),
-            usize::from(interrupt_first)
-        );
-        if interrupt_first {
-            assert_eq!(bytes.last(), Some(&0x03));
+        let release_session = Arc::clone(&sess);
+        let sink = Arc::clone(&written);
+        let bind_next = std::thread::spawn(move || {
+            probe(&release_session);
+            if interrupt_first == Some(true) {
+                interrupt_rx.recv().unwrap();
+            }
+            let released = release_session.release_managed("exec-1");
+            let at_release = sink.lock().unwrap().clone();
+            if interrupt_first == Some(false) {
+                first_tx.send(()).unwrap();
+            }
+            let bind = release_session.try_bind_managed("pb", "exec-2");
+            (released, at_release, bind)
+        });
+        for _ in 0..2 {
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         }
+        assert!(!interrupt.is_finished() && !bind_next.is_finished());
+        assert_eq!(sess.managed_execution_id().as_deref(), Some("exec-1"));
+        assert!(written.lock().unwrap().is_empty());
+        release_tx.send(()).unwrap();
+        submit.await.unwrap().unwrap();
+        let result = interrupt.join().unwrap();
+        let (released, at_release, bind_result) = bind_next.join().unwrap();
         assert!(released);
-        // Session is still Running exec-1, so exec-2 cannot bind yet.
-        assert!(bind_result.is_err());
+        assert_eq!(bind_result.err().as_deref(), Some("Session is not idle."));
+        if let Some(first) = interrupt_first {
+            assert_eq!(result.is_ok(), first);
+        }
+        let mut expected = command_payload(ShellKind::Pwsh, "echo hi").into_bytes();
+        match result {
+            Ok(()) => expected.push(0x03),
+            Err(reason) => assert_eq!(reason, "Session is not owned by this execution."),
+        }
+        // The complete payload precedes any interrupt. No byte may arrive late.
+        assert_eq!(at_release, expected);
+        assert_eq!(*written.lock().unwrap(), expected);
         sess.finish_run_for_test(130);
         sess.try_bind_managed("pb", "exec-2").unwrap();
-        let before = written.lock().unwrap().len();
-        assert!(sess.interrupt_managed("exec-1").is_err());
-        assert_eq!(written.lock().unwrap().len(), before);
+        assert_eq!(
+            sess.interrupt_managed("exec-1").unwrap_err(),
+            "Session is not owned by this execution."
+        );
+        assert_eq!(sess.managed_execution_id().as_deref(), Some("exec-2"));
+        assert_eq!(*written.lock().unwrap(), expected);
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
